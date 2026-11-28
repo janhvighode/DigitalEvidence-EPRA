@@ -246,6 +246,9 @@ class _InvestigatorCaseReportsTabState
   Future<void> _previewPdf(dynamic reportId, String reportTitle) async {
     final effectiveCaseId =
         (widget.caseData["case_id"] ?? widget.caseId).toString();
+    final effectiveReportId = (reportId != null && reportId.toString().trim().isNotEmpty)
+        ? reportId
+        : (_selectedReportId ?? effectiveCaseId);
     final defaultName = reportTitle.trim().isNotEmpty
         ? (reportTitle.toLowerCase().endsWith('.pdf') ? reportTitle : "$reportTitle.pdf")
         : "case_${effectiveCaseId}_report.pdf";
@@ -254,7 +257,7 @@ class _InvestigatorCaseReportsTabState
       context: context,
       request: () => _apiService.previewCaseReportById(
         effectiveCaseId,
-        reportId,
+        effectiveReportId,
       ),
       defaultFileName: defaultName,
     );
@@ -269,6 +272,9 @@ class _InvestigatorCaseReportsTabState
 
     final effectiveCaseId =
         (widget.caseData["case_id"] ?? widget.caseId).toString();
+    final effectiveReportId = (reportId != null && reportId.toString().trim().isNotEmpty)
+        ? reportId
+        : (_selectedReportId ?? effectiveCaseId);
     final defaultName = reportTitle.trim().isNotEmpty
         ? (reportTitle.toLowerCase().endsWith('.pdf') ? reportTitle : "$reportTitle.pdf")
         : "case_${effectiveCaseId}_report.pdf";
@@ -277,7 +283,7 @@ class _InvestigatorCaseReportsTabState
       context: context,
       request: () => _apiService.downloadCaseReportById(
         effectiveCaseId,
-        reportId,
+        effectiveReportId,
       ),
       defaultFileName: defaultName,
       defaultMimeType: "application/pdf",

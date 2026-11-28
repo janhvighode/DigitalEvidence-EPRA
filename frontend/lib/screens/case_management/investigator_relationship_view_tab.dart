@@ -1186,21 +1186,67 @@ class _InvestigatorRelationshipViewTabState
       );
     }
 
+    if (nodeType == "Person / Entity" || nodeType == "Suspect" || nodeType == "Entity") {
+      final suspId = detail["suspect_id"] ?? detail["id"] ?? _selectedNode?.id ?? "N/A";
+      final suspName = detail["suspect_name"] ?? detail["name"] ?? _selectedNode?.label ?? "Unknown";
+      final entityType = detail["entity_type"] ?? detail["category"] ?? "Suspect";
+      final rank = detail["rank"] != null ? "${detail['rank']}" : "N/A";
+      final epraScore = _formatEpraScore(detail["total_epra_score"] ?? detail["epra_score"] ?? detail["score"]);
+      final confidence = detail["confidence_score"] != null
+          ? "${detail['confidence_score']}"
+          : "N/A";
+      final linkedEvidence = detail["linked_evidence_count"] != null
+          ? "${detail['linked_evidence_count']}"
+          : "${_edges.where((e) => e.sourceId == _selectedNode?.id || e.targetId == _selectedNode?.id).length}";
+
+      return Column(
+        children: [
+          _nodeDetailRow("Suspect ID", "$suspId"),
+          _nodeDetailRow("Name", "$suspName"),
+          _nodeDetailRow("Entity Type", "$entityType"),
+          _nodeDetailRow("Rank", rank),
+          _nodeDetailRow("EPRA Score", epraScore),
+          _nodeDetailRow("Confidence", confidence),
+          _nodeDetailRow("Linked Evidence", linkedEvidence),
+        ],
+      );
+    }
+
+    if (nodeType == "Device") {
+      final devName = detail["device_name"] ?? detail["label"] ?? _selectedNode?.label ?? "Hardware Device";
+      final cat = detail["category"] ?? "HARDWARE";
+      final connectedCount = _edges
+          .where(
+            (e) =>
+                e.sourceId == _selectedNode?.id ||
+                e.targetId == _selectedNode?.id,
+          )
+          .length;
+      return Column(
+        children: [
+          _nodeDetailRow("Device Name", "$devName"),
+          _nodeDetailRow("Category", "$cat"),
+          _nodeDetailRow("Connected Links", "$connectedCount"),
+        ],
+      );
+    }
+
     // Evidence Node Fields
     final rawId = detail["evidence_id"] ?? detail["id"] ?? _selectedNode?.id;
     final evId = rawId != null
         ? (rawId.toString().startsWith("EV-") ? rawId.toString() : "EV-$rawId")
         : "N/A";
     final fileType = detail["file_type"] ?? detail["type"] ?? "File";
-    final fileSize = detail["file_size"] ?? detail["size"] ?? "N/A";
+    final fileSize = detail["file_size_formatted"] ?? detail["file_size"] ?? detail["size"] ?? "N/A";
     final uploadedRaw = detail["uploaded_on"] ?? detail["created_at"];
     final uploadedOn = _formatDateTime(uploadedRaw);
     final analysisStatus =
         detail["analysis_status"] ?? detail["status"] ?? "Complete";
     final priority = detail["priority"] ?? detail["priority_level"] ?? "Medium";
-    final epraScore = detail["epra_score"] ?? detail["score"] ?? "N/A";
+    final rawScore = detail["epra_score"] ?? detail["score"];
+    final epraScore = _formatEpraScore(rawScore);
     final epraRank = detail["epra_rank"] ?? detail["rank"] ?? "N/A";
-    final integrity = detail["integrity_status"] ?? "Verified";
+    final integrity = detail["verification_status"] ?? detail["integrity_status"] ?? "Verified";
 
     // Count connected edges
     final connectedCount = _edges
@@ -1225,7 +1271,7 @@ class _InvestigatorRelationshipViewTabState
           "EPRA Priority",
           _priorityPill(priority.toString()),
         ),
-        _nodeDetailRow("EPRA Score", epraScore.toString()),
+        _nodeDetailRow("EPRA Score", epraScore),
         _nodeDetailRow("EPRA Rank", epraRank.toString()),
         _nodeDetailRowWithWidget(
           "Integrity Status",
@@ -1399,8 +1445,93 @@ class _InvestigatorRelationshipViewTabState
     }
   }
 
+  String _formatEpraScore(dynamic val) {
+    if (val == null) return "N/A";
+    if (val is num) return val.toStringAsFixed(1);
+    final str = val.toString().trim();
+    if (str.isEmpty || str == "null") return "N/A";
+    final parsed = double.tryParse(str);
+    if (parsed != null) return parsed.toStringAsFixed(1);
+    return str;
+  }
+
+  Map<String, String> _buildCleanDetailsMap(Map<String, dynamic> raw) {
+    final Map<String, dynamic> merged = Map<String, dynamic>.from(raw);
+    if (merged["properties"] is Map) {
+      final innerProps = Map<String, dynamic>.from(merged["properties"] as Map);
+      innerProps.forEach((k, v) {
+        if (!merged.containsKey(k) || merged[k] == null) {
+          merged[k] = v;
+        }
+      });
+      merged.remove("properties");
+    }
+
+    final cleanMap = <String, String>{};
+
+    void addField(String label, dynamic value) {
+      if (value == null) return;
+      if (value is Map || value is List) return;
+      final s = value.toString().trim();
+      if (s.isEmpty || s == "null") return;
+      cleanMap[label] = s;
+    }
+
+    if (merged["evidence_id"] != null) addField("Evidence ID", merged["evidence_id"]);
+    if (merged["suspect_id"] != null) addField("Suspect ID", merged["suspect_id"]);
+    if (merged["suspect_name"] != null) addField("Suspect Name", merged["suspect_name"]);
+    if (merged["label"] != null) addField("Name / Label", merged["label"].toString().replaceAll("\n", " "));
+    if (merged["node_type"] != null) addField("Node Type", merged["node_type"]);
+    if (merged["category"] != null) addField("Category", merged["category"]);
+    if (merged["file_name"] != null) addField("File Name", merged["file_name"]);
+    if (merged["file_type"] != null) addField("File Type", merged["file_type"]);
+    final fSize = merged["file_size_formatted"] ?? merged["file_size"] ?? merged["size"];
+    if (fSize != null) addField("File Size", fSize);
+    if (merged["sha256_hash"] != null) addField("SHA-256 Hash", merged["sha256_hash"]);
+    final integ = merged["verification_status"] ?? merged["integrity_status"];
+    if (integ != null) addField("Integrity Status", integ);
+    final aStatus = merged["analysis_status"] ?? merged["status"];
+    if (aStatus != null) addField("Analysis Status", aStatus);
+    final prio = merged["priority"] ?? merged["priority_level"];
+    if (prio != null) addField("Priority", prio);
+    final score = merged["epra_score"] ?? merged["total_epra_score"] ?? merged["score"];
+    if (score != null) addField("EPRA Score", _formatEpraScore(score));
+    final rank = merged["epra_rank"] ?? merged["rank"];
+    if (rank != null) addField("Rank", rank);
+    if (merged["confidence_score"] != null) addField("Confidence Score", merged["confidence_score"]);
+    if (merged["linked_evidence_count"] != null) addField("Linked Evidence", merged["linked_evidence_count"]);
+    if (merged["device_name"] != null) addField("Device Name", merged["device_name"]);
+    final created = merged["created_at"] ?? merged["uploaded_on"];
+    if (created != null) addField("Created / Uploaded", _formatDateTime(created));
+
+    final ignoreKeys = {
+      'id', 'node_id', 'numeric_id', 'properties', 'connected_edges',
+      'connected_nodes_count', 'evidence_id', 'suspect_id', 'suspect_name',
+      'label', 'node_type', 'category', 'file_name', 'file_type', 'file_size',
+      'size', 'file_size_formatted', 'file_size_bytes', 'sha256_hash',
+      'verification_status', 'integrity_status', 'analysis_status', 'status',
+      'priority', 'priority_level', 'epra_score', 'total_epra_score', 'score',
+      'epra_rank', 'rank', 'confidence_score', 'linked_evidence_count',
+      'device_name', 'created_at', 'uploaded_on'
+    };
+
+    merged.forEach((k, v) {
+      if (!ignoreKeys.contains(k) && v != null && v is! Map && v is! List) {
+        final valStr = v.toString().trim();
+        if (valStr.isNotEmpty && valStr != "null") {
+          final niceLabel = k.replaceAll("_", " ").split(" ").map((w) => w.isNotEmpty ? "${w[0].toUpperCase()}${w.substring(1)}" : "").join(" ");
+          cleanMap[niceLabel] = valStr;
+        }
+      }
+    });
+
+    return cleanMap;
+  }
+
   void _openFullDetailsModal() {
-    final detail = _selectedNodeDetail ?? _selectedNode?.properties ?? {};
+    final rawDetail = _selectedNodeDetail ?? _selectedNode?.properties ?? {};
+    final cleanDetails = _buildCleanDetailsMap(rawDetail);
+
     showDialog(
       context: context,
       builder: (context) {
@@ -1410,7 +1541,10 @@ class _InvestigatorRelationshipViewTabState
           ),
           backgroundColor: Colors.white,
           child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 500),
+            constraints: BoxConstraints(
+              maxWidth: 520,
+              maxHeight: MediaQuery.of(context).size.height * 0.82,
+            ),
             child: Padding(
               padding: const EdgeInsets.all(22),
               child: Column(
@@ -1420,12 +1554,15 @@ class _InvestigatorRelationshipViewTabState
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      Text(
-                        "${_selectedNode?.label.replaceAll("\n", " ")} Details",
-                        style: const TextStyle(
-                          color: navy,
-                          fontSize: 15,
-                          fontWeight: FontWeight.w800,
+                      Expanded(
+                        child: Text(
+                          "${_selectedNode?.label.replaceAll("\n", " ") ?? 'Node'} Details",
+                          style: const TextStyle(
+                            color: navy,
+                            fontSize: 15,
+                            fontWeight: FontWeight.w800,
+                          ),
+                          overflow: TextOverflow.ellipsis,
                         ),
                       ),
                       IconButton(
@@ -1438,41 +1575,48 @@ class _InvestigatorRelationshipViewTabState
                       ),
                     ],
                   ),
-                  const SizedBox(height: 14),
+                  const SizedBox(height: 12),
                   const Divider(height: 1, color: cardBorder),
-                  const SizedBox(height: 14),
-                  ...detail.entries.map((e) {
-                    return Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 4),
-                      child: Row(
+                  const SizedBox(height: 12),
+                  Flexible(
+                    child: SingleChildScrollView(
+                      child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          SizedBox(
-                            width: 140,
-                            child: Text(
-                              e.key.toString(),
-                              style: const TextStyle(
-                                color: mutedText,
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.w600,
-                              ),
+                        children: cleanDetails.entries.map((e) {
+                          return Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 4),
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                SizedBox(
+                                  width: 140,
+                                  child: Text(
+                                    e.key,
+                                    style: const TextStyle(
+                                      color: mutedText,
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ),
+                                Expanded(
+                                  child: Text(
+                                    e.value,
+                                    style: const TextStyle(
+                                      color: navy,
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                ),
+                              ],
                             ),
-                          ),
-                          Expanded(
-                            child: Text(
-                              e.value.toString(),
-                              style: const TextStyle(
-                                color: navy,
-                                fontSize: 12,
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                          ),
-                        ],
+                          );
+                        }).toList(),
                       ),
-                    );
-                  }),
-                  const SizedBox(height: 20),
+                    ),
+                  ),
+                  const SizedBox(height: 16),
                   Align(
                     alignment: Alignment.centerRight,
                     child: OutlinedButton(

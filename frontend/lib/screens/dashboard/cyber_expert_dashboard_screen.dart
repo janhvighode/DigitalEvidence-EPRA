@@ -281,6 +281,7 @@ class _CyberExpertDashboardScreenState
         _selectedCaseForWorkspace = {
           "id": caseId,
           "case_id": caseId,
+          "initial_tab": targetTab,
           if (evidenceId != null) "evidence_id": evidenceId,
         };
         _activeCaseId = caseId.toString();
@@ -372,7 +373,15 @@ class _CyberExpertDashboardScreenState
                           : _selectedIndex == 3
                           ? const CbirScreen(isEmbeddedTab: false)
                           : _selectedIndex == 4
-                          ? const SuspectRankingScreen()
+                          ? SuspectRankingScreen(
+                              key: ValueKey(
+                                "suspect_ranking_${_selectedCaseForWorkspace?['case_id'] ?? _selectedCaseForWorkspace?['id'] ?? _activeCaseId}",
+                              ),
+                              initialCaseId: _selectedCaseForWorkspace?['case_id'] ??
+                                  _selectedCaseForWorkspace?['id'] ??
+                                  (_activeCaseId != "My Cases" ? _activeCaseId : null),
+                              initialCaseData: _selectedCaseForWorkspace,
+                            )
                           : _selectedIndex == 6
                           ? const ProfileScreen()
                           : _selectedIndex == 7

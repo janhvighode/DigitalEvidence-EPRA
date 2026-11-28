@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+  import 'package:flutter/material.dart';
 import '../services/session_manager.dart';
 
 /// Wraps the application to record user interactions across all screens.

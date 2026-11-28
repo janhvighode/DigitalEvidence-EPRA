@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -42,6 +43,7 @@ class CbirScreen extends StatefulWidget {
 class _CbirScreenState extends State<CbirScreen> {
   final ApiService _apiService = ApiService();
   final CyberExpertMyCasesService _myCasesService = CyberExpertMyCasesService();
+  static final Map<String, Uint8List> _previewCache = {};
 
   // Search Mode & State (Member-3 Live Integration)
   CbirSearchMode _currentSearchMode = CbirSearchMode.text;
@@ -167,7 +169,7 @@ class _CbirScreenState extends State<CbirScreen> {
   Future<void> _initializeScreen() async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      _authToken = prefs.getString("token");
+      _authToken = prefs.getString("access_token") ?? prefs.getString("token");
     } catch (_) {}
 
     if (widget.initialSearchMode != null) {
@@ -313,6 +315,10 @@ class _CbirScreenState extends State<CbirScreen> {
               .whereType<Map>()
               .map((item) => Map<String, dynamic>.from(item))
               .toList();
+        }
+
+        for (final img in images) {
+          img["case_id"] ??= (decoded is Map ? decoded["case_id"] : null) ?? caseId;
         }
 
         if (mounted) {
@@ -718,6 +724,26 @@ class _CbirScreenState extends State<CbirScreen> {
                 .toList();
           }
 
+          for (final item in rawList) {
+            item["case_id"] ??= decoded["case_id"] ?? caseId;
+            final evId = item["evidence_id"] ?? item["id"];
+            final fn = item["file_name"] ?? item["filename"] ?? item["candidate_filename"];
+            if ((item["preview_url"] == null || item["preview_url"].toString().isEmpty) && _caseImages.isNotEmpty) {
+              final matched = _caseImages.firstWhere(
+                (img) =>
+                    (evId != null && img["evidence_id"]?.toString() == evId.toString()) ||
+                    (fn != null && img["file_name"]?.toString() == fn.toString()),
+                orElse: () => {},
+              );
+              if (matched.isNotEmpty) {
+                item["preview_url"] ??= matched["preview_url"] ?? matched["image_url"];
+                item["image_url"] ??= matched["image_url"] ?? matched["preview_url"];
+                item["thumbnail"] ??= matched["thumbnail"];
+                item["image_data"] ??= matched["image_data"];
+              }
+            }
+          }
+
           final int count = decoded["results_count"] is int
               ? decoded["results_count"] as int
               : rawList.length;
@@ -781,7 +807,9 @@ class _CbirScreenState extends State<CbirScreen> {
                   "matched_terms": [query],
                   "snippet": "Matched forensic evidence record for '$query'",
                   "reason": "Keyword match in case metadata extraction index",
-                  "image_data": m["image_data"] ?? m["thumbnail"] ?? m["preview_url"],
+                  "preview_url": m["preview_url"] ?? m["image_url"],
+                  "image_url": m["image_url"] ?? m["preview_url"],
+                  "image_data": m["preview_url"] ?? m["image_url"] ?? m["image_data"] ?? m["thumbnail"],
                 });
               }
             }
@@ -811,7 +839,9 @@ class _CbirScreenState extends State<CbirScreen> {
                 "matched_terms": [query],
                 "snippet": "Evidence '$fn' matches keyword '$query'",
                 "reason": "Matched keyword '$query' in case image evidence filename",
-                "image_data": img["image_data"] ?? img["thumbnail"] ?? img["base64"] ?? img["preview_url"],
+                "preview_url": img["preview_url"] ?? img["image_url"],
+                "image_url": img["image_url"] ?? img["preview_url"],
+                "image_data": img["preview_url"] ?? img["image_url"] ?? img["image_data"] ?? img["thumbnail"] ?? img["base64"],
               });
             }
           }
@@ -1158,6 +1188,36 @@ class _CbirScreenState extends State<CbirScreen> {
       );
     } finally {
       if (mounted) {
+        detailData["case_id"] ??= caseId;
+        // Ensure image reference fields are never lost
+        if ((detailData["preview_url"] == null || detailData["preview_url"].toString().isEmpty) && candidate["preview_url"] != null) {
+          detailData["preview_url"] = candidate["preview_url"];
+        }
+        if ((detailData["image_url"] == null || detailData["image_url"].toString().isEmpty) && candidate["image_url"] != null) {
+          detailData["image_url"] = candidate["image_url"];
+        }
+        if ((detailData["image_data"] == null || detailData["image_data"].toString().isEmpty) && candidate["image_data"] != null) {
+          detailData["image_data"] = candidate["image_data"];
+        }
+        if ((detailData["thumbnail"] == null || detailData["thumbnail"].toString().isEmpty) && candidate["thumbnail"] != null) {
+          detailData["thumbnail"] = candidate["thumbnail"];
+        }
+        if (_caseImages.isNotEmpty &&
+            (detailData["preview_url"] == null || detailData["preview_url"].toString().isEmpty)) {
+          final matched = _caseImages.firstWhere(
+            (img) =>
+                img["evidence_id"]?.toString() == candidateEvidenceId ||
+                img["file_name"]?.toString() ==
+                    (detailData["candidate_filename"] ?? detailData["file_name"])?.toString(),
+            orElse: () => {},
+          );
+          if (matched.isNotEmpty) {
+            detailData["preview_url"] ??= matched["preview_url"] ?? matched["image_url"];
+            detailData["image_url"] ??= matched["image_url"] ?? matched["preview_url"];
+            detailData["thumbnail"] ??= matched["thumbnail"];
+            detailData["image_data"] ??= matched["image_data"];
+          }
+        }
         _showDetailsModal(detailData);
       }
     }
@@ -1187,7 +1247,18 @@ class _CbirScreenState extends State<CbirScreen> {
             data["signals"]?["semantic_score"] ??
             (data["candidate"] is Map
                 ? data["candidate"]["semantic_score"]
-                : null);
+                : null) ??
+            (isExactDup ? 1.0 : null);
+        final relevanceScoreDisplay = data["relevance_score_display"]?.toString() ??
+            (data["relevance_score"] != null
+                ? (data["relevance_score"] is num
+                    ? "${((data["relevance_score"] as num) * 100).toStringAsFixed(1)}%"
+                    : data["relevance_score"].toString())
+                : (data["score"] != null
+                    ? (data["score"] is num
+                        ? "${((data["score"] as num) * 100).toStringAsFixed(1)}%"
+                        : data["score"].toString())
+                    : (isExactDup ? "100%" : null)));
         final classification = (isExactDup
                 ? "Exact Duplicate"
                 : (data["classification"] ??
@@ -1367,8 +1438,13 @@ class _CbirScreenState extends State<CbirScreen> {
                                         ],
                                       ),
                                     ),
-                                  _buildModalRow("Evidence ID", evidenceId),
+                                   _buildModalRow("Evidence ID", evidenceId),
                                   _buildModalRow("File Name", fileName),
+                                  if (relevanceScoreDisplay != null)
+                                    _buildModalRow(
+                                      "Relevance Score",
+                                      relevanceScoreDisplay,
+                                    ),
                                   _buildModalRow(
                                     "Visual Similarity",
                                     visualScore != null
@@ -1420,7 +1496,8 @@ class _CbirScreenState extends State<CbirScreen> {
                               child: _buildSignalCard(
                                 "Edge (Canny)",
                                 data["edge_similarity"] ??
-                                    data["signals"]?["edge_similarity"],
+                                    data["signals"]?["edge_similarity"] ??
+                                    (isExactDup ? 1.0 : null),
                               ),
                             ),
                             const SizedBox(width: 10),
@@ -1428,7 +1505,8 @@ class _CbirScreenState extends State<CbirScreen> {
                               child: _buildSignalCard(
                                 "ORB (Keypoints)",
                                 data["orb_similarity"] ??
-                                    data["signals"]?["orb_similarity"],
+                                    data["signals"]?["orb_similarity"] ??
+                                    (isExactDup ? 1.0 : null),
                               ),
                             ),
                             const SizedBox(width: 10),
@@ -1436,7 +1514,8 @@ class _CbirScreenState extends State<CbirScreen> {
                               child: _buildSignalCard(
                                 "Color (HSV)",
                                 data["color_similarity"] ??
-                                    data["signals"]?["color_similarity"],
+                                    data["signals"]?["color_similarity"] ??
+                                    (isExactDup ? 1.0 : null),
                               ),
                             ),
                             const SizedBox(width: 10),
@@ -1444,7 +1523,8 @@ class _CbirScreenState extends State<CbirScreen> {
                               child: _buildSignalCard(
                                 "Grayscale",
                                 data["grayscale_similarity"] ??
-                                    data["signals"]?["grayscale_similarity"],
+                                    data["signals"]?["grayscale_similarity"] ??
+                                    (isExactDup ? 1.0 : null),
                               ),
                             ),
                           ],
@@ -1663,8 +1743,8 @@ class _CbirScreenState extends State<CbirScreen> {
   Widget _buildSignalCard(String label, dynamic rawScore) {
     final scoreNum = _extractDouble(rawScore);
     final text = scoreNum != null
-        ? "${(scoreNum * 100).toStringAsFixed(0)}%"
-        : "N/A";
+        ? "${(scoreNum * 100).toStringAsFixed(scoreNum * 100 == (scoreNum * 100).roundToDouble() ? 0 : 1)}%"
+        : "— (Not available)";
 
     return Container(
       padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 8),
@@ -4539,6 +4619,10 @@ class _CbirScreenState extends State<CbirScreen> {
     final colorScore = _extractDouble(
       item["color_similarity"] ?? item["signals"]?["color_similarity"],
     );
+    final grayscaleScore = _extractDouble(
+      item["grayscale_similarity"] ?? item["signals"]?["grayscale_similarity"],
+    );
+    final semanticScore = _extractSemanticScore(item);
     final visualScore = _extractVisualScore(item);
 
     // Visual Match badge label & color
@@ -4616,18 +4700,17 @@ class _CbirScreenState extends State<CbirScreen> {
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
               // Feature signal score pills
-              Row(
-                mainAxisSize: MainAxisSize.min,
+              Wrap(
+                spacing: 4,
+                runSpacing: 2,
                 children: [
                   if (edgeScore != null) _buildScorePill("Edge", edgeScore),
-                  if (orbScore != null) ...[
-                    const SizedBox(width: 6),
-                    _buildScorePill("ORB", orbScore),
-                  ],
-                  if (colorScore != null) ...[
-                    const SizedBox(width: 6),
-                    _buildScorePill("Color", colorScore),
-                  ],
+                  if (orbScore != null) _buildScorePill("ORB", orbScore),
+                  if (colorScore != null) _buildScorePill("Color", colorScore),
+                  if (grayscaleScore != null)
+                    _buildScorePill("Grayscale", grayscaleScore),
+                  if (semanticScore != null && !isExactDup)
+                    _buildScorePill("Semantic", semanticScore),
                 ],
               ),
               const SizedBox(height: 6),
@@ -4642,7 +4725,9 @@ class _CbirScreenState extends State<CbirScreen> {
                   ),
                 ),
                 child: Text(
-                  matchBadge.label,
+                  visualScore != null && !matchBadge.label.contains("%")
+                      ? "${matchBadge.label} • ${(visualScore * 100).toStringAsFixed(visualScore * 100 == (visualScore * 100).roundToDouble() ? 0 : 1)}%"
+                      : matchBadge.label,
                   style: TextStyle(
                     color: matchBadge.color,
                     fontSize: 11,
@@ -4717,7 +4802,7 @@ class _CbirScreenState extends State<CbirScreen> {
             ),
           ),
           Text(
-            "${(score * 100).toStringAsFixed(0)}%",
+            "${(score * 100).toStringAsFixed(score * 100 == (score * 100).roundToDouble() ? 0 : 1)}%",
             style: const TextStyle(
               color: navyText,
               fontSize: 10,
@@ -5346,9 +5431,10 @@ class _CbirScreenState extends State<CbirScreen> {
             item["search_mode"] ??
             "text")
         .toString();
-    final rawScore = item["relevance_score"] ??
-        item["similarity_score"] ??
-        item["score"];
+    final rawScore = item["relevance_score_display"] ??
+        item["relevance_score"] ??
+        item["score"] ??
+        item["similarity_score"];
     final matchedTerms = item["matched_terms"];
     final snippet = (item["snippet"] ??
             item["reason"] ??
@@ -5550,7 +5636,8 @@ class _CbirScreenState extends State<CbirScreen> {
 
   Widget _buildRelevanceScorePill(dynamic rawScore) {
     if (rawScore == null) {
-      return const Text("-", style: TextStyle(fontSize: 12, color: mutedText));
+      return const Text("— (Not available)",
+          style: TextStyle(fontSize: 12, color: mutedText));
     }
     String displayStr;
     if (rawScore is num) {
@@ -5777,16 +5864,59 @@ class _CbirScreenState extends State<CbirScreen> {
                           _buildModalRow("Match Type", item["match_type"].toString()),
                         if (item["match_source"] != null)
                           _buildModalRow("Match Source", item["match_source"].toString()),
-                        if (item["similarity_score"] != null)
-                          _buildModalRow("Similarity Score", item["similarity_score"].toString()),
-                        if (item["relevance_score"] != null)
-                          _buildModalRow("Relevance Score", item["relevance_score"].toString()),
+                        if (item["relevance_score_display"] != null)
+                          _buildModalRow("Relevance Score", item["relevance_score_display"].toString())
+                        else if (item["relevance_score"] != null)
+                          _buildModalRow("Relevance Score", item["relevance_score"].toString())
+                        else if (item["similarity_score"] != null)
+                          _buildModalRow("Similarity Score", item["similarity_score"].toString())
+                        else if (item["score"] != null)
+                          _buildModalRow("Score", item["score"].toString()),
+                        if (item.containsKey("semantic_score"))
+                          _buildModalRow(
+                            "Semantic Score",
+                            item["semantic_score"] != null
+                                ? (item["semantic_score"] is num
+                                    ? "${((item["semantic_score"] as num) * 100).toStringAsFixed(1)}%"
+                                    : item["semantic_score"].toString())
+                                : "— (Not available)",
+                          ),
                         if (item.containsKey("visual_similarity_score"))
                           _buildModalRow(
                             "Visual Similarity Score",
                             item["visual_similarity_score"] != null
-                                ? item["visual_similarity_score"].toString()
+                                ? (item["visual_similarity_score"] is num
+                                    ? "${((item["visual_similarity_score"] as num) * 100).toStringAsFixed(1)}%"
+                                    : item["visual_similarity_score"].toString())
                                 : "— (Not available)",
+                          ),
+                        if (item.containsKey("edge_similarity") && item["edge_similarity"] != null)
+                          _buildModalRow(
+                            "Edge Similarity",
+                            item["edge_similarity"] is num
+                                ? "${((item["edge_similarity"] as num) * 100).toStringAsFixed(1)}%"
+                                : item["edge_similarity"].toString(),
+                          ),
+                        if (item.containsKey("orb_similarity") && item["orb_similarity"] != null)
+                          _buildModalRow(
+                            "ORB Similarity",
+                            item["orb_similarity"] is num
+                                ? "${((item["orb_similarity"] as num) * 100).toStringAsFixed(1)}%"
+                                : item["orb_similarity"].toString(),
+                          ),
+                        if (item.containsKey("color_similarity") && item["color_similarity"] != null)
+                          _buildModalRow(
+                            "Color Similarity",
+                            item["color_similarity"] is num
+                                ? "${((item["color_similarity"] as num) * 100).toStringAsFixed(1)}%"
+                                : item["color_similarity"].toString(),
+                          ),
+                        if (item.containsKey("grayscale_similarity") && item["grayscale_similarity"] != null)
+                          _buildModalRow(
+                            "Grayscale Similarity",
+                            item["grayscale_similarity"] is num
+                                ? "${((item["grayscale_similarity"] as num) * 100).toStringAsFixed(1)}%"
+                                : item["grayscale_similarity"].toString(),
                           ),
                         if (item["relationship_path"] != null)
                           _buildModalRow("Relationship Path", item["relationship_path"].toString()),
@@ -5886,71 +6016,59 @@ class _CbirScreenState extends State<CbirScreen> {
     String evidenceId,
     Map<String, dynamic> item,
   ) {
-    // 1. If base64 / URL image data is already in item or cached, render it directly
-    final fileName = (item["file_name"] ?? item["filename"] ?? "").toString();
-    final cached = _caseImages.firstWhere(
-      (img) =>
-          img["evidence_id"]?.toString() == evidenceId ||
-          (fileName.isNotEmpty && img["file_name"]?.toString() == fileName),
-      orElse: () => {},
-    );
+    final previewSource = _extractPreviewSource(item);
 
-    final rawImage = item["image_data"] ??
-        item["thumbnail"] ??
-        item["base64"] ??
-        item["image_url"] ??
-        item["preview_url"] ??
-        cached["image_data"] ??
-        cached["thumbnail"] ??
-        cached["base64"];
-
-    if (rawImage != null) {
-      final imgStr = rawImage.toString().trim();
-      if (imgStr.startsWith("data:image")) {
+    if (previewSource != null) {
+      if (previewSource.startsWith("data:image")) {
         try {
-          final base64Part =
-              imgStr.contains(",") ? imgStr.split(",").last : imgStr;
+          final base64Part = previewSource.split(",").last;
           final bytes = base64Decode(base64Part);
           return ClipRRect(
             borderRadius: BorderRadius.circular(8),
             child: Image.memory(bytes, height: 180, fit: BoxFit.contain),
           );
         } catch (_) {}
-      } else if (imgStr.length > 200 &&
-          !imgStr.startsWith("http") &&
-          !imgStr.contains("/") &&
-          !imgStr.contains("\\")) {
+      } else if (previewSource.length > 200 &&
+          !previewSource.startsWith("http") &&
+          !previewSource.contains("/") &&
+          !previewSource.contains("\\")) {
         try {
-          final bytes = base64Decode(imgStr);
+          final bytes = base64Decode(previewSource);
           return ClipRRect(
             borderRadius: BorderRadius.circular(8),
             child: Image.memory(bytes, height: 180, fit: BoxFit.contain),
           );
         } catch (_) {}
-      } else if (imgStr.startsWith("http://") || imgStr.startsWith("https://")) {
-        return ClipRRect(
-          borderRadius: BorderRadius.circular(8),
-          child: Image.network(
-            imgStr,
-            height: 180,
-            fit: BoxFit.contain,
-            errorBuilder: (ctx, err, stack) =>
-                _buildUnavailablePreviewPlaceholder(
-                    "Preview image could not be loaded."),
-          ),
-        );
       }
     }
 
-    // 2. Fetch binary via existing authenticated metadata preview endpoint
-    if (caseId == null || evidenceId == "N/A" || evidenceId.isEmpty) {
+    if (previewSource != null && _previewCache.containsKey(previewSource)) {
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(8),
+        child: Image.memory(_previewCache[previewSource]!, height: 180, fit: BoxFit.contain),
+      );
+    }
+    final metaKey = "meta_${caseId}_$evidenceId";
+    if (_previewCache.containsKey(metaKey)) {
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(8),
+        child: Image.memory(_previewCache[metaKey]!, height: 180, fit: BoxFit.contain),
+      );
+    }
+
+    if (previewSource == null && (caseId == null || evidenceId.isEmpty || evidenceId == "N/A")) {
       return _buildUnavailablePreviewPlaceholder("Case or evidence ID unavailable.");
     }
 
-    return FutureBuilder<http.Response>(
-      future: _apiService.getCaseEvidenceMetadataPreview(caseId, evidenceId),
+    return FutureBuilder<Uint8List?>(
+      future: _loadPreviewBytes(
+        previewUrl: previewSource,
+        caseId: caseId,
+        evidenceId: evidenceId,
+      ),
       builder: (ctx, snapshot) {
-        if (snapshot.connectionState == ConnectionState.waiting) {
+        if (snapshot.connectionState == ConnectionState.waiting &&
+            !snapshot.hasData) {
           return Container(
             height: 100,
             alignment: Alignment.center,
@@ -5966,7 +6084,9 @@ class _CbirScreenState extends State<CbirScreen> {
                   width: 18,
                   height: 18,
                   child: CircularProgressIndicator(
-                      strokeWidth: 2, color: royalBlue),
+                    strokeWidth: 2,
+                    color: royalBlue,
+                  ),
                 ),
                 SizedBox(width: 10),
                 Text(
@@ -5977,16 +6097,7 @@ class _CbirScreenState extends State<CbirScreen> {
             ),
           );
         }
-
-        if (snapshot.hasError) {
-          return _buildUnavailablePreviewPlaceholder("File unavailable");
-        }
-
-        final resp = snapshot.data;
-        if (resp != null &&
-            resp.statusCode >= 200 &&
-            resp.statusCode < 300 &&
-            resp.bodyBytes.isNotEmpty) {
+        if (snapshot.data != null && snapshot.data!.isNotEmpty) {
           return ClipRRect(
             borderRadius: BorderRadius.circular(8),
             child: Container(
@@ -5996,17 +6107,10 @@ class _CbirScreenState extends State<CbirScreen> {
                 borderRadius: BorderRadius.circular(8),
                 border: Border.all(color: cardBorder),
               ),
-              child: Image.memory(resp.bodyBytes, fit: BoxFit.contain),
+              child: Image.memory(snapshot.data!, fit: BoxFit.contain),
             ),
           );
         }
-
-        if (resp != null && resp.statusCode == 404) {
-          return _buildUnavailablePreviewPlaceholder(
-            "Evidence file is not available in persistent storage. (File unavailable)",
-          );
-        }
-
         return _buildUnavailablePreviewPlaceholder("File unavailable");
       },
     );
@@ -6017,60 +6121,48 @@ class _CbirScreenState extends State<CbirScreen> {
     String evidenceId,
     String fileName,
   ) {
-    // 1. Check if image data or base64 exists directly in data or cached in _caseImages
-    final cached = _caseImages.firstWhere(
-      (img) =>
-          img["evidence_id"]?.toString() == evidenceId ||
-          (fileName != "Unknown" && img["file_name"]?.toString() == fileName),
-      orElse: () => {},
-    );
+    final previewSource = _extractPreviewSource(data);
+    final caseId = data["case_id"] ?? _getApiCaseId();
 
-    final rawImage = data["image_data"] ??
-        data["thumbnail"] ??
-        data["base64"] ??
-        data["image_url"] ??
-        data["preview_url"] ??
-        cached["image_data"] ??
-        cached["thumbnail"] ??
-        cached["base64"];
-
-    if (rawImage != null) {
-      final imgStr = rawImage.toString().trim();
-      if (imgStr.startsWith("data:image")) {
+    if (previewSource != null) {
+      if (previewSource.startsWith("data:image")) {
         try {
-          final base64Part =
-              imgStr.contains(",") ? imgStr.split(",").last : imgStr;
+          final base64Part = previewSource.split(",").last;
           final bytes = base64Decode(base64Part);
           return Image.memory(bytes, fit: BoxFit.contain);
         } catch (_) {}
-      } else if (imgStr.length > 200 &&
-          !imgStr.startsWith("http") &&
-          !imgStr.contains("/") &&
-          !imgStr.contains("\\")) {
+      } else if (previewSource.length > 200 &&
+          !previewSource.startsWith("http") &&
+          !previewSource.contains("/") &&
+          !previewSource.contains("\\")) {
         try {
-          final bytes = base64Decode(imgStr);
+          final bytes = base64Decode(previewSource);
           return Image.memory(bytes, fit: BoxFit.contain);
         } catch (_) {}
-      } else if (imgStr.startsWith("http://") || imgStr.startsWith("https://")) {
-        return Image.network(
-          imgStr,
-          fit: BoxFit.contain,
-          errorBuilder: (ctx, err, stack) =>
-              _buildFallbackImagePlaceholder(data),
-        );
       }
     }
 
-    final caseId = data["case_id"] ?? _getApiCaseId();
-    if (caseId == null || evidenceId == "N/A" || evidenceId.isEmpty) {
+    if (previewSource != null && _previewCache.containsKey(previewSource)) {
+      return Image.memory(_previewCache[previewSource]!, fit: BoxFit.contain);
+    }
+    final metaKey = "meta_${caseId}_$evidenceId";
+    if (_previewCache.containsKey(metaKey)) {
+      return Image.memory(_previewCache[metaKey]!, fit: BoxFit.contain);
+    }
+
+    if (previewSource == null && (caseId == null || evidenceId.isEmpty || evidenceId == "N/A")) {
       return _buildFallbackImagePlaceholder(data);
     }
 
-    // 2. Controlled stream via existing metadata preview endpoint
-    return FutureBuilder<http.Response>(
-      future: _apiService.getCaseEvidenceMetadataPreview(caseId, evidenceId),
+    return FutureBuilder<Uint8List?>(
+      future: _loadPreviewBytes(
+        previewUrl: previewSource,
+        caseId: caseId,
+        evidenceId: evidenceId,
+      ),
       builder: (ctx, snapshot) {
-        if (snapshot.connectionState == ConnectionState.waiting) {
+        if (snapshot.connectionState == ConnectionState.waiting &&
+            !snapshot.hasData) {
           return const Center(
             child: SizedBox(
               width: 24,
@@ -6082,12 +6174,8 @@ class _CbirScreenState extends State<CbirScreen> {
             ),
           );
         }
-        final resp = snapshot.data;
-        if (resp != null &&
-            resp.statusCode >= 200 &&
-            resp.statusCode < 300 &&
-            resp.bodyBytes.isNotEmpty) {
-          return Image.memory(resp.bodyBytes, fit: BoxFit.contain);
+        if (snapshot.data != null && snapshot.data!.isNotEmpty) {
+          return Image.memory(snapshot.data!, fit: BoxFit.contain);
         }
         return _buildFallbackImagePlaceholder(data);
       },
@@ -6233,6 +6321,152 @@ class _CbirScreenState extends State<CbirScreen> {
   // ============================================================
 
   Widget _buildImageWidget(Map<String, dynamic> item) {
+    final previewSource = _extractPreviewSource(item);
+    final caseId = item["case_id"] ?? _getApiCaseId();
+    final evId = (item["candidate_evidence_id"] ??
+            item["evidence_id"] ??
+            item["id"] ??
+            "")
+        .toString();
+
+    if (previewSource != null) {
+      if (previewSource.startsWith("data:image")) {
+        try {
+          final base64Part = previewSource.split(",").last;
+          final bytes = base64Decode(base64Part);
+          return Image.memory(bytes, fit: BoxFit.cover);
+        } catch (_) {}
+      } else if (previewSource.length > 200 &&
+          !previewSource.startsWith("http") &&
+          !previewSource.contains("/") &&
+          !previewSource.contains("\\")) {
+        try {
+          final bytes = base64Decode(previewSource);
+          return Image.memory(bytes, fit: BoxFit.cover);
+        } catch (_) {}
+      }
+    }
+
+    if (previewSource != null && _previewCache.containsKey(previewSource)) {
+      return Image.memory(_previewCache[previewSource]!, fit: BoxFit.cover);
+    }
+    final metaKey = "meta_${caseId}_$evId";
+    if (evId.isNotEmpty && _previewCache.containsKey(metaKey)) {
+      return Image.memory(_previewCache[metaKey]!, fit: BoxFit.cover);
+    }
+
+    if (previewSource == null &&
+        (caseId == null || evId.isEmpty || evId == "N/A")) {
+      return _buildFallbackImagePlaceholder(item);
+    }
+
+    return FutureBuilder<Uint8List?>(
+      future: _loadPreviewBytes(
+        previewUrl: previewSource,
+        caseId: caseId,
+        evidenceId: evId,
+      ),
+      builder: (ctx, snapshot) {
+        if (snapshot.connectionState == ConnectionState.waiting &&
+            !snapshot.hasData) {
+          return const Center(
+            child: SizedBox(
+              width: 16,
+              height: 16,
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+                color: royalBlue,
+              ),
+            ),
+          );
+        }
+        if (snapshot.data != null && snapshot.data!.isNotEmpty) {
+          return Image.memory(snapshot.data!, fit: BoxFit.cover);
+        }
+        return _buildFallbackImagePlaceholder(item);
+      },
+    );
+  }
+
+  String? _resolvePreviewUrl(dynamic rawUrl) {
+    if (rawUrl == null) return null;
+    final str = rawUrl.toString().trim();
+    if (str.isEmpty || str == "null" || str == "N/A") return null;
+
+    // Base64 data URI
+    if (str.startsWith("data:image")) return str;
+
+    // Raw base64 string
+    if (str.length > 200 &&
+        !str.startsWith("http") &&
+        !str.contains("/") &&
+        !str.contains("\\")) {
+      return str;
+    }
+
+    // Full URL
+    if (str.startsWith("http://") || str.startsWith("https://")) {
+      return str;
+    }
+
+    // Do NOT construct or accept local filesystem paths
+    if (str.startsWith("uploads/") ||
+        str.startsWith("uploads\\") ||
+        str.startsWith("/uploads/") ||
+        str.startsWith("\\uploads\\") ||
+        str.contains(":\\") ||
+        RegExp(r'^[a-zA-Z]:[/\\]').hasMatch(str)) {
+      return null;
+    }
+
+    // Do NOT use raw filenames as an image URL
+    if (!str.contains("/") && !str.contains("\\")) {
+      return null;
+    }
+
+    // Relative backend path starting with slash
+    if (str.startsWith("/")) {
+      return "${ApiConstants.baseUrl}$str";
+    }
+
+    // Relative path without leading slash
+    return "${ApiConstants.baseUrl}/$str";
+  }
+
+  String? _extractPreviewSource(Map<String, dynamic> item) {
+    // 1. Direct fields on item
+    final p1 = _resolvePreviewUrl(item["preview_url"]);
+    if (p1 != null) return p1;
+
+    final p2 = _resolvePreviewUrl(item["image_url"]);
+    if (p2 != null) return p2;
+
+    final p3 = _resolvePreviewUrl(item["image_data"]);
+    if (p3 != null) return p3;
+
+    final p4 = _resolvePreviewUrl(item["thumbnail"]);
+    if (p4 != null) return p4;
+
+    final p5 = _resolvePreviewUrl(item["base64"]);
+    if (p5 != null) return p5;
+
+    // 2. Nested candidate map if present
+    if (item["candidate"] is Map) {
+      final cand = item["candidate"] as Map<String, dynamic>;
+      final cp1 = _resolvePreviewUrl(cand["preview_url"]);
+      if (cp1 != null) return cp1;
+
+      final cp2 = _resolvePreviewUrl(cand["image_url"]);
+      if (cp2 != null) return cp2;
+
+      final cp3 = _resolvePreviewUrl(cand["image_data"]);
+      if (cp3 != null) return cp3;
+
+      final cp4 = _resolvePreviewUrl(cand["thumbnail"]);
+      if (cp4 != null) return cp4;
+    }
+
+    // 3. Fallback to matched case image in _caseImages if available
     final evId = item["candidate_evidence_id"] ??
         item["evidence_id"] ??
         item["id"];
@@ -6241,60 +6475,282 @@ class _CbirScreenState extends State<CbirScreen> {
         item["filename"] ??
         item["image_name"];
 
-    Map<String, dynamic> cached = {};
     if ((evId != null || fn != null) && _caseImages.isNotEmpty) {
-      cached = _caseImages.firstWhere(
+      final cached = _caseImages.firstWhere(
         (img) =>
             (evId != null &&
                 img["evidence_id"]?.toString() == evId.toString()) ||
             (fn != null && img["file_name"]?.toString() == fn.toString()),
         orElse: () => {},
       );
+      if (cached.isNotEmpty) {
+        final cp1 = _resolvePreviewUrl(cached["preview_url"]);
+        if (cp1 != null) return cp1;
+
+        final cp2 = _resolvePreviewUrl(cached["image_url"]);
+        if (cp2 != null) return cp2;
+
+        final cp3 = _resolvePreviewUrl(cached["image_data"]);
+        if (cp3 != null) return cp3;
+
+        final cp4 = _resolvePreviewUrl(cached["thumbnail"]);
+        if (cp4 != null) return cp4;
+      }
     }
 
-    final rawImage = item["image_data"] ??
-        item["thumbnail"] ??
-        item["base64"] ??
-        item["image_url"] ??
-        item["preview_url"] ??
-        cached["image_data"] ??
-        cached["thumbnail"] ??
-        cached["base64"] ??
-        item["image"] ??
-        item["image_path"];
+    return null;
+  }
 
-    if (rawImage != null) {
-      final imgStr = rawImage.toString().trim();
+  bool _isImageBinary(Uint8List bytes) {
+    if (bytes.length < 4) return false;
+    // JPEG: FF D8 FF
+    if (bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF) return true;
+    // PNG: 89 50 4E 47
+    if (bytes[0] == 0x89 &&
+        bytes[1] == 0x50 &&
+        bytes[2] == 0x4E &&
+        bytes[3] == 0x47) {
+      return true;
+    }
+    // GIF: 47 49 46 38 ('GIF8')
+    if (bytes[0] == 0x47 &&
+        bytes[1] == 0x49 &&
+        bytes[2] == 0x46 &&
+        bytes[3] == 0x38) {
+      return true;
+    }
+    // WEBP: 'RIFF'....'WEBP'
+    if (bytes.length >= 12 &&
+        bytes[0] == 0x52 &&
+        bytes[1] == 0x49 &&
+        bytes[2] == 0x46 &&
+        bytes[3] == 0x46 &&
+        bytes[8] == 0x57 &&
+        bytes[9] == 0x45 &&
+        bytes[10] == 0x42 &&
+        bytes[11] == 0x50) {
+      return true;
+    }
+    // BMP: 42 4D ('BM')
+    if (bytes[0] == 0x42 && bytes[1] == 0x4D) return true;
+    return false;
+  }
 
-      // Case 1: Base64 data URI or pure base64
-      if (imgStr.startsWith("data:image")) {
-        try {
-          final base64Part = imgStr.split(",").last;
-          final bytes = base64Decode(base64Part);
-          return Image.memory(bytes, fit: BoxFit.cover);
-        } catch (_) {}
-      } else if (imgStr.length > 200 &&
-          !imgStr.startsWith("http") &&
-          !imgStr.contains("/") &&
-          !imgStr.contains("\\")) {
-        try {
-          final bytes = base64Decode(imgStr);
-          return Image.memory(bytes, fit: BoxFit.cover);
-        } catch (_) {}
+  Future<Uint8List?> _loadPreviewBytes({
+    String? previewUrl,
+    dynamic caseId,
+    String? evidenceId,
+  }) async {
+    // 1. Check in-memory cache
+    if (previewUrl != null && _previewCache.containsKey(previewUrl)) {
+      return _previewCache[previewUrl];
+    }
+    final metaKey = "meta_${caseId}_$evidenceId";
+    if (caseId != null &&
+        evidenceId != null &&
+        evidenceId.isNotEmpty &&
+        evidenceId != "N/A") {
+      if (_previewCache.containsKey(metaKey)) {
+        return _previewCache[metaKey];
       }
+    }
 
-      // Case 2: Network URL
-      if (imgStr.startsWith("http://") || imgStr.startsWith("https://")) {
-        return Image.network(
-          imgStr,
-          fit: BoxFit.cover,
-          errorBuilder: (ctx, err, stack) =>
-              _buildFallbackImagePlaceholder(item),
+    // Ensure _authToken is loaded if null
+    if (_authToken == null || _authToken!.isEmpty) {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        _authToken =
+            prefs.getString("access_token") ?? prefs.getString("token");
+      } catch (_) {}
+    }
+
+    final headers = <String, String>{
+      "Accept": "image/*, application/json, */*",
+    };
+    if (_authToken != null && _authToken!.isNotEmpty) {
+      headers["Authorization"] = "Bearer $_authToken";
+    }
+
+    Future<Uint8List?> processResponse(http.Response resp, {String? requestUrl}) async {
+      if (resp.statusCode >= 200 && resp.statusCode < 300 && resp.bodyBytes.isNotEmpty) {
+        final bytes = resp.bodyBytes;
+        final ctype = (resp.headers["content-type"] ?? "").toLowerCase();
+
+        // Binary image verification: magic bytes or image Content-Type
+        if (_isImageBinary(bytes) || ctype.startsWith("image/")) {
+          if (requestUrl != null) _previewCache[requestUrl] = bytes;
+          if (previewUrl != null && previewUrl.isNotEmpty) _previewCache[previewUrl] = bytes;
+          if (evidenceId != null && evidenceId.isNotEmpty && evidenceId != "N/A") {
+            _previewCache[metaKey] = bytes;
+          }
+          return bytes;
+        }
+
+        // If JSON response (e.g. metadata with nested base64 or preview_url)
+        if (ctype.contains("application/json") ||
+            (bytes.isNotEmpty && (bytes[0] == 0x7B || bytes[0] == 0x5B))) {
+          try {
+            final decoded = jsonDecode(utf8.decode(bytes));
+            if (decoded is Map<String, dynamic>) {
+              final raw = decoded["preview_url"] ??
+                  decoded["image_url"] ??
+                  decoded["image_data"] ??
+                  decoded["base64"] ??
+                  decoded["thumbnail"];
+              if (raw != null) {
+                final rawResolved = _resolvePreviewUrl(raw);
+                if (rawResolved != null) {
+                  if (rawResolved.startsWith("data:image")) {
+                    final b64Part = rawResolved.split(",").last;
+                    final decodedBytes = base64Decode(b64Part);
+                    if (requestUrl != null) _previewCache[requestUrl] = decodedBytes;
+                    if (previewUrl != null && previewUrl.isNotEmpty) _previewCache[previewUrl] = decodedBytes;
+                    _previewCache[metaKey] = decodedBytes;
+                    return decodedBytes;
+                  }
+                  final subResp = await http
+                      .get(Uri.parse(rawResolved), headers: headers)
+                      .timeout(const Duration(seconds: 10));
+                  if (subResp.statusCode >= 200 &&
+                      subResp.statusCode < 300 &&
+                      subResp.bodyBytes.isNotEmpty) {
+                    if (_isImageBinary(subResp.bodyBytes) ||
+                        (subResp.headers["content-type"] ?? "").toLowerCase().contains("image")) {
+                      if (requestUrl != null) _previewCache[requestUrl] = subResp.bodyBytes;
+                      if (previewUrl != null && previewUrl.isNotEmpty) _previewCache[previewUrl] = subResp.bodyBytes;
+                      _previewCache[metaKey] = subResp.bodyBytes;
+                      return subResp.bodyBytes;
+                    }
+                  }
+                }
+              }
+            }
+          } catch (_) {}
+        }
+      }
+      return null;
+    }
+
+    // 2. If previewUrl is provided, attempt to fetch it directly
+    if (previewUrl != null && previewUrl.isNotEmpty) {
+      final resolved = _resolvePreviewUrl(previewUrl);
+      if (resolved != null) {
+        if (resolved.startsWith("data:image")) {
+          try {
+            final b64 = resolved.split(",").last;
+            final bytes = base64Decode(b64);
+            _previewCache[previewUrl] = bytes;
+            if (evidenceId != null &&
+                evidenceId.isNotEmpty &&
+                evidenceId != "N/A") {
+              _previewCache[metaKey] = bytes;
+            }
+            return bytes;
+          } catch (_) {}
+        } else if (resolved.length > 200 &&
+            !resolved.startsWith("http") &&
+            !resolved.contains("/") &&
+            !resolved.contains("\\")) {
+          try {
+            final bytes = base64Decode(resolved);
+            _previewCache[previewUrl] = bytes;
+            if (evidenceId != null &&
+                evidenceId.isNotEmpty &&
+                evidenceId != "N/A") {
+              _previewCache[metaKey] = bytes;
+            }
+            return bytes;
+          } catch (_) {}
+        } else if (resolved.startsWith("http://") ||
+            resolved.startsWith("https://")) {
+          try {
+            final uri = Uri.parse(resolved);
+            final resp = await http
+                .get(uri, headers: headers)
+                .timeout(const Duration(seconds: 10));
+            final result = await processResponse(resp, requestUrl: previewUrl);
+            if (result != null) return result;
+          } catch (_) {}
+        }
+      }
+    }
+
+    // 3. Fallback to authenticated evidence preview endpoints if caseId & evidenceId are present
+    if (caseId != null &&
+        evidenceId != null &&
+        evidenceId.isNotEmpty &&
+        evidenceId != "N/A") {
+      dynamic altCaseId;
+      if (_selectedCase != null) {
+        if (_selectedCase!["id"] != null && _selectedCase!["id"] != caseId) {
+          altCaseId = _selectedCase!["id"];
+        } else if (_selectedCase!["case_id"] != null &&
+            _selectedCase!["case_id"] != caseId) {
+          altCaseId = _selectedCase!["case_id"];
+        }
+      }
+      if (altCaseId == null && _assignedCases.isNotEmpty) {
+        final matchedCase = _assignedCases.firstWhere(
+          (c) =>
+              c["id"] == caseId ||
+              c["case_id"] == caseId ||
+              c["id"]?.toString() == caseId.toString() ||
+              c["case_id"]?.toString() == caseId.toString(),
+          orElse: () => {},
         );
+        if (matchedCase.isNotEmpty) {
+          if (matchedCase["id"] != null && matchedCase["id"] != caseId) {
+            altCaseId = matchedCase["id"];
+          } else if (matchedCase["case_id"] != null &&
+              matchedCase["case_id"] != caseId) {
+            altCaseId = matchedCase["case_id"];
+          }
+        }
+      }
+
+      dynamic numericEvidenceId;
+      if (_caseImages.isNotEmpty) {
+        final matchedImg = _caseImages.firstWhere(
+          (img) =>
+              img["evidence_id"]?.toString() == evidenceId ||
+              img["id"]?.toString() == evidenceId,
+          orElse: () => {},
+        );
+        if (matchedImg.isNotEmpty && matchedImg["id"] != null) {
+          numericEvidenceId = matchedImg["id"];
+        }
+      }
+
+      final candidateUrls = <String>[];
+      final encodedEvId = Uri.encodeComponent(evidenceId);
+
+      candidateUrls.add(ApiConstants.caseEvidencePreview(caseId, encodedEvId));
+      candidateUrls.add(ApiConstants.caseEvidenceMetadataPreview(caseId, encodedEvId));
+      candidateUrls.add(ApiConstants.caseEvidenceContent(caseId, encodedEvId));
+
+      if (altCaseId != null) {
+        candidateUrls.add(ApiConstants.caseEvidencePreview(altCaseId, encodedEvId));
+        candidateUrls.add(ApiConstants.caseEvidenceMetadataPreview(altCaseId, encodedEvId));
+      }
+
+      if (numericEvidenceId != null && numericEvidenceId.toString() != evidenceId) {
+        candidateUrls.add(ApiConstants.caseEvidencePreview(caseId, numericEvidenceId));
+        candidateUrls.add(ApiConstants.caseEvidenceMetadataPreview(caseId, numericEvidenceId));
+      }
+
+      for (final url in candidateUrls) {
+        try {
+          final uri = Uri.parse(url);
+          final resp = await http
+              .get(uri, headers: headers)
+              .timeout(const Duration(seconds: 10));
+          final result = await processResponse(resp, requestUrl: url);
+          if (result != null) return result;
+        } catch (_) {}
       }
     }
 
-    return _buildFallbackImagePlaceholder(item);
+    return null;
   }
 
   Widget _buildFallbackImagePlaceholder(Map<String, dynamic> item) {
@@ -6347,15 +6803,31 @@ class _CbirScreenState extends State<CbirScreen> {
       rawId = widget.initialCaseId;
     }
 
-    if (rawId != null) {
-      final directInt = int.tryParse(rawId.toString());
-      if (directInt != null) return directInt;
-      final digitsOnly = rawId.toString().replaceAll(RegExp(r'[^0-9]'), '');
-      if (digitsOnly.isNotEmpty) {
-        final parsed = int.tryParse(digitsOnly);
-        if (parsed != null) return parsed;
+    if (rawId == null) return null;
+
+    // Check if rawId matches any case in _assignedCases to resolve the real DB integer ID
+    if (_assignedCases.isNotEmpty) {
+      final match = _assignedCases.firstWhere(
+        (c) =>
+            c["id"] == rawId ||
+            c["case_id"] == rawId ||
+            c["case_number"] == rawId ||
+            c["id"]?.toString() == rawId.toString() ||
+            c["case_id"]?.toString() == rawId.toString(),
+        orElse: () => {},
+      );
+      if (match.isNotEmpty && match["id"] != null) {
+        final dbId = int.tryParse(match["id"].toString());
+        if (dbId != null) return dbId;
+        return match["id"];
       }
     }
+
+    final directInt = int.tryParse(rawId.toString());
+    if (directInt != null) return directInt;
+
+    // Preserve original string like "CASE-6922" so backend can resolve it by case code,
+    // rather than stripping digits to a non-existent database ID (e.g. 6922 != 90002).
     return rawId;
   }
 
@@ -6392,14 +6864,44 @@ class _CbirScreenState extends State<CbirScreen> {
   }
 
   double? _extractVisualScore(Map<String, dynamic> item) {
-    final raw = item["visual_similarity_score"] ??
-        item["visual_similarity"] ??
-        item["similarity"] ??
-        item["score"] ??
-        (item["candidate"] is Map
-            ? item["candidate"]["visual_similarity_score"]
-            : null);
-    return _extractDouble(raw);
+    if (item.containsKey("visual_similarity_score")) {
+      return _extractDouble(item["visual_similarity_score"]);
+    }
+    if (item.containsKey("visual_similarity")) {
+      return _extractDouble(item["visual_similarity"]);
+    }
+    if (item["candidate"] is Map) {
+      final cand = item["candidate"] as Map;
+      if (cand.containsKey("visual_similarity_score")) {
+        return _extractDouble(cand["visual_similarity_score"]);
+      }
+      if (cand.containsKey("visual_similarity")) {
+        return _extractDouble(cand["visual_similarity"]);
+      }
+    }
+    if (item.containsKey("similarity")) {
+      return _extractDouble(item["similarity"]);
+    }
+    return null;
+  }
+
+  double? _extractSemanticScore(Map<String, dynamic> item) {
+    if (item.containsKey("semantic_score")) {
+      return _extractDouble(item["semantic_score"]);
+    }
+    if (item.containsKey("semantic_similarity")) {
+      return _extractDouble(item["semantic_similarity"]);
+    }
+    if (item["candidate"] is Map) {
+      final cand = item["candidate"] as Map;
+      if (cand.containsKey("semantic_score")) {
+        return _extractDouble(cand["semantic_score"]);
+      }
+      if (cand.containsKey("semantic_similarity")) {
+        return _extractDouble(cand["semantic_similarity"]);
+      }
+    }
+    return null;
   }
 
   double? _extractDouble(dynamic val) {

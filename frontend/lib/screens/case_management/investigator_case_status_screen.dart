@@ -158,31 +158,73 @@ class _InvestigatorCaseStatusScreenState
     int urCount = 0;
     int cCount = 0;
 
-    if (data is Map<String, dynamic>) {
-      // 1. Extract summary / counts if present
-      final summary =
-          data["summary"] ??
-          data["status_counts"] ??
-          data["counts"] ??
-          data["statistics"] ??
-          data;
+    bool hasBackendCounts = false;
 
-      if (summary is Map) {
+    if (data is Map<String, dynamic>) {
+      // 1. Extract summary / counts if present (guarding against string summary)
+      final statusCounts = (data["status_counts"] is Map)
+          ? data["status_counts"]
+          : (data["counts"] is Map)
+              ? data["counts"]
+              : (data["statistics"] is Map)
+                  ? data["statistics"]
+                  : (data["summary"] is Map)
+                      ? data["summary"]
+                      : data;
+
+      final hasTopLevelBoardCounts = data.containsKey("open_count") ||
+          data.containsKey("in_progress_count") ||
+          data.containsKey("under_review_count") ||
+          data.containsKey("closed_count");
+
+      final hasNestedCounts = statusCounts is Map &&
+          (statusCounts.containsKey("open_count") ||
+              statusCounts.containsKey("open") ||
+              statusCounts.containsKey("OPEN") ||
+              statusCounts.containsKey("open_cases") ||
+              statusCounts.containsKey("in_progress_count") ||
+              statusCounts.containsKey("in_progress") ||
+              statusCounts.containsKey("IN_PROGRESS") ||
+              statusCounts.containsKey("in_progress_cases") ||
+              statusCounts.containsKey("under_review_count") ||
+              statusCounts.containsKey("under_review") ||
+              statusCounts.containsKey("UNDER_REVIEW") ||
+              statusCounts.containsKey("under_review_cases") ||
+              statusCounts.containsKey("closed_count") ||
+              statusCounts.containsKey("closed") ||
+              statusCounts.containsKey("CLOSED") ||
+              statusCounts.containsKey("closed_cases"));
+
+      if (hasTopLevelBoardCounts || hasNestedCounts) {
+        hasBackendCounts = true;
+        final nestedMap = statusCounts is Map ? statusCounts : null;
         oCount = _toInt(
-          summary["open"] ?? summary["OPEN"] ?? summary["open_cases"],
+          data["open_count"] ??
+              nestedMap?["open_count"] ??
+              nestedMap?["open"] ??
+              nestedMap?["OPEN"] ??
+              nestedMap?["open_cases"],
         );
         ipCount = _toInt(
-          summary["in_progress"] ??
-              summary["IN_PROGRESS"] ??
-              summary["in_progress_cases"],
+          data["in_progress_count"] ??
+              nestedMap?["in_progress_count"] ??
+              nestedMap?["in_progress"] ??
+              nestedMap?["IN_PROGRESS"] ??
+              nestedMap?["in_progress_cases"],
         );
         urCount = _toInt(
-          summary["under_review"] ??
-              summary["UNDER_REVIEW"] ??
-              summary["under_review_cases"],
+          data["under_review_count"] ??
+              nestedMap?["under_review_count"] ??
+              nestedMap?["under_review"] ??
+              nestedMap?["UNDER_REVIEW"] ??
+              nestedMap?["under_review_cases"],
         );
         cCount = _toInt(
-          summary["closed"] ?? summary["CLOSED"] ?? summary["closed_cases"],
+          data["closed_count"] ??
+              nestedMap?["closed_count"] ??
+              nestedMap?["closed"] ??
+              nestedMap?["CLOSED"] ??
+              nestedMap?["closed_cases"],
         );
       }
 
@@ -192,22 +234,57 @@ class _InvestigatorCaseStatusScreenState
       if (rawCases is List) {
         parsedCases = rawCases
             .whereType<Map>()
-            .map((e) => Map<String, dynamic>.from(e))
+            .map((e) {
+              final m = Map<String, dynamic>.from(e);
+              if (m["case_information"] is Map) {
+                final info = Map<String, dynamic>.from(m["case_information"] as Map);
+                info.forEach((k, v) {
+                  if (v != null && v.toString().trim().isNotEmpty) {
+                    if (!m.containsKey(k) || m[k] == null || m[k].toString().trim().isEmpty) {
+                      m[k] = v;
+                    }
+                  }
+                });
+              }
+              return m;
+            })
             .toList();
+      } else if (data["case_id"] != null || data["id"] != null) {
+        final m = Map<String, dynamic>.from(data);
+        if (m["case_information"] is Map) {
+          final info = Map<String, dynamic>.from(m["case_information"] as Map);
+          info.forEach((k, v) {
+            if (v != null && v.toString().trim().isNotEmpty) {
+              if (!m.containsKey(k) || m[k] == null || m[k].toString().trim().isEmpty) {
+                m[k] = v;
+              }
+            }
+          });
+        }
+        parsedCases = [m];
       }
     } else if (data is List) {
       parsedCases = data
           .whereType<Map>()
-          .map((e) => Map<String, dynamic>.from(e))
+          .map((e) {
+            final m = Map<String, dynamic>.from(e);
+            if (m["case_information"] is Map) {
+              final info = Map<String, dynamic>.from(m["case_information"] as Map);
+              info.forEach((k, v) {
+                if (v != null && v.toString().trim().isNotEmpty) {
+                  if (!m.containsKey(k) || m[k] == null || m[k].toString().trim().isEmpty) {
+                    m[k] = v;
+                  }
+                }
+              });
+            }
+            return m;
+          })
           .toList();
     }
 
     // If summary counts were not returned in response metadata, calculate only from the genuine loaded cases
-    if (oCount == 0 &&
-        ipCount == 0 &&
-        urCount == 0 &&
-        cCount == 0 &&
-        parsedCases.isNotEmpty) {
+    if (!hasBackendCounts && parsedCases.isNotEmpty) {
       for (final c in parsedCases) {
         final st = (c["status"] ?? c["current_status"] ?? "")
             .toString()
@@ -243,6 +320,53 @@ class _InvestigatorCaseStatusScreenState
     if (v is double) return v;
     if (v is num) return v.toDouble();
     return double.tryParse(v.toString()) ?? 0.0;
+  }
+
+  Map<String, dynamic> _mergeCaseData(
+    Map<String, dynamic> caseItem,
+    Map<String, dynamic>? detailData,
+  ) {
+    final merged = Map<String, dynamic>.from(caseItem);
+
+    // If caseItem has nested case_information, pull fields to root if missing or empty
+    if (caseItem["case_information"] is Map) {
+      final info = Map<String, dynamic>.from(caseItem["case_information"] as Map);
+      info.forEach((k, v) {
+        if (v != null && v.toString().trim().isNotEmpty) {
+          if (!merged.containsKey(k) ||
+              merged[k] == null ||
+              merged[k].toString().trim().isEmpty) {
+            merged[k] = v;
+          }
+        }
+      });
+    }
+
+    if (detailData != null) {
+      detailData.forEach((k, v) {
+        if (v != null && v.toString().trim().isNotEmpty) {
+          merged[k] = v;
+        } else if (!merged.containsKey(k)) {
+          merged[k] = v;
+        }
+      });
+
+      // If detailData has nested case_information, unpack missing or empty root fields
+      if (detailData["case_information"] is Map) {
+        final info = Map<String, dynamic>.from(detailData["case_information"] as Map);
+        info.forEach((k, v) {
+          if (v != null && v.toString().trim().isNotEmpty) {
+            if (!merged.containsKey(k) ||
+                merged[k] == null ||
+                merged[k].toString().trim().isEmpty) {
+              merged[k] = v;
+            }
+          }
+        });
+      }
+    }
+
+    return merged;
   }
 
   // Expansion & Detail Loading
@@ -284,10 +408,31 @@ class _InvestigatorCaseStatusScreenState
 
       if (detailRes.statusCode >= 200 && detailRes.statusCode < 300) {
         final decoded = jsonDecode(detailRes.body);
+        Map<String, dynamic>? detailMap;
         if (decoded is Map<String, dynamic>) {
-          _caseDetails[caseId] = decoded;
+          detailMap = decoded;
         } else if (decoded is Map) {
-          _caseDetails[caseId] = Map<String, dynamic>.from(decoded);
+          detailMap = Map<String, dynamic>.from(decoded);
+        }
+        if (detailMap != null) {
+          if (detailMap["case"] is Map) {
+            final innerCase = Map<String, dynamic>.from(detailMap["case"] as Map);
+            detailMap = {...innerCase, ...detailMap};
+          } else if (detailMap["data"] is Map) {
+            final innerData = Map<String, dynamic>.from(detailMap["data"] as Map);
+            detailMap = {...innerData, ...detailMap};
+          }
+          if (detailMap["case_information"] is Map) {
+            final info = Map<String, dynamic>.from(detailMap["case_information"] as Map);
+            info.forEach((k, v) {
+              if (v != null && v.toString().trim().isNotEmpty) {
+                if (!detailMap!.containsKey(k) || detailMap[k] == null || detailMap[k].toString().trim().isEmpty) {
+                  detailMap[k] = v;
+                }
+              }
+            });
+          }
+          _caseDetails[caseId] = detailMap;
         }
       }
 
@@ -1061,9 +1206,7 @@ class _InvestigatorCaseStatusScreenState
 
     // Deep case data (merges loaded detail over list summary)
     final detailData = _caseDetails[caseId];
-    final mergedData = detailData != null
-        ? {...caseItem, ...detailData}
-        : caseItem;
+    final mergedData = _mergeCaseData(caseItem, detailData);
 
     final caseTitle =
         mergedData["title"] ?? mergedData["case_title"] ?? "Untitled Case";
@@ -2806,12 +2949,61 @@ class _InvestigatorCaseStatusScreenState
   // TAB 4: CASE DETAILS
   // ============================================================
   Widget _buildTabCaseDetails(Map<String, dynamic> caseData) {
-    final desc =
-        caseData["description"] ?? "No description available for this case.";
-    final cyberCell =
-        caseData["cyber_cell"] ?? caseData["cyber_cell_name"] ?? "-";
-    final location = caseData["location"] ?? caseData["city"] ?? "-";
-    final incidentDate = caseData["incident_date"] ?? "-";
+    final descRaw = caseData["description"] ??
+        caseData["case_description"] ??
+        (caseData["case_information"] is Map
+            ? (caseData["case_information"] as Map)["description"]
+            : null);
+    final desc = (descRaw != null && descRaw.toString().trim().isNotEmpty)
+        ? descRaw.toString().trim()
+        : "-";
+
+    final summaryRaw = caseData["summary"] ??
+        caseData["case_summary"] ??
+        (caseData["case_information"] is Map
+            ? (caseData["case_information"] as Map)["summary"]
+            : null);
+    final summary = (summaryRaw != null && summaryRaw.toString().trim().isNotEmpty)
+        ? summaryRaw.toString().trim()
+        : "-";
+
+    final authorRaw = caseData["author"] ??
+        caseData["created_by_name"] ??
+        (caseData["case_information"] is Map
+            ? ((caseData["case_information"] as Map)["author"] ??
+                (caseData["case_information"] as Map)["created_by_name"])
+            : null);
+    final author = (authorRaw != null && authorRaw.toString().trim().isNotEmpty)
+        ? authorRaw.toString().trim()
+        : "-";
+
+    final cyberCellRaw = caseData["cyber_cell"] ??
+        caseData["cyber_cell_name"] ??
+        (caseData["case_information"] is Map
+            ? ((caseData["case_information"] as Map)["cyber_cell"] ??
+                (caseData["case_information"] as Map)["cyber_cell_name"])
+            : null);
+    final cyberCell = (cyberCellRaw != null && cyberCellRaw.toString().trim().isNotEmpty)
+        ? cyberCellRaw.toString().trim()
+        : "-";
+
+    final locationRaw = caseData["location"] ??
+        caseData["city"] ??
+        (caseData["case_information"] is Map
+            ? ((caseData["case_information"] as Map)["location"] ??
+                (caseData["case_information"] as Map)["city"])
+            : null);
+    final location = (locationRaw != null && locationRaw.toString().trim().isNotEmpty)
+        ? locationRaw.toString().trim()
+        : "-";
+
+    final incidentDateRaw = caseData["incident_date"] ??
+        (caseData["case_information"] is Map
+            ? (caseData["case_information"] as Map)["incident_date"]
+            : null);
+    final incidentDate = (incidentDateRaw != null && incidentDateRaw.toString().trim().isNotEmpty)
+        ? incidentDateRaw.toString().trim()
+        : "-";
 
     return Container(
       padding: const EdgeInsets.all(18),
@@ -2833,15 +3025,30 @@ class _InvestigatorCaseStatusScreenState
           ),
           const SizedBox(height: 6),
           Text(
-            desc.toString(),
+            desc,
+            style: const TextStyle(fontSize: 13, color: mutedText, height: 1.4),
+          ),
+          const SizedBox(height: 14),
+          const Text(
+            "Summary",
+            style: TextStyle(
+              fontSize: 14,
+              fontWeight: FontWeight.w800,
+              color: navy,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            summary,
             style: const TextStyle(fontSize: 13, color: mutedText, height: 1.4),
           ),
           const SizedBox(height: 16),
           const Divider(height: 1, color: cardBorder),
           const SizedBox(height: 14),
-          _buildInfoRow("Cyber Cell Branch", cyberCell.toString()),
-          _buildInfoRow("Location", location.toString()),
-          _buildInfoRow("Incident Date", incidentDate.toString()),
+          _buildInfoRow("Author", author),
+          _buildInfoRow("Cyber Cell Branch", cyberCell),
+          _buildInfoRow("Location", location),
+          _buildInfoRow("Incident Date", incidentDate),
         ],
       ),
     );

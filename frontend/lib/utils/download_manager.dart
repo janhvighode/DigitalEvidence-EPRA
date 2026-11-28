@@ -71,19 +71,20 @@ class DownloadManager {
           throw Exception("Downloaded file is empty");
         }
 
-        final contentType = response.headers['content-type'] ??
+        final contentType = (response.headers['content-type'] ??
             response.headers['Content-Type'] ??
             defaultMimeType ??
-            'application/octet-stream';
+            'application/octet-stream').toLowerCase();
 
-        // Check if the 200 OK response is actually an error/placeholder JSON
-        if (contentType.toLowerCase().contains('application/json') &&
-            !defaultFileName.toLowerCase().endsWith('.json')) {
+        final isJsonExpected = defaultFileName.toLowerCase().endsWith('.json');
+        final looksLikeJson = _isLikelyJson(bytes);
+
+        // Check if the response is actually an error/placeholder JSON disguised as PDF or other binary
+        if ((contentType.contains('application/json') || looksLikeJson) && !isJsonExpected) {
           try {
-            final decoded = jsonDecode(response.body);
+            final decoded = jsonDecode(utf8.decode(bytes));
             if (decoded is Map) {
-              if (decoded.containsKey('detail') ||
-                  decoded.containsKey('error')) {
+              if (decoded.containsKey('detail') || decoded.containsKey('error')) {
                 final err = (decoded['detail'] ?? decoded['error']).toString();
                 throw Exception(err);
               }
@@ -128,30 +129,23 @@ class DownloadManager {
         onError?.call("Session expired");
         return false;
       } else if (response.statusCode == 403) {
-        final msg = "Access denied. You do not have permission to download this file.";
+        final msg = _extractBackendError(response, fallback: "Access denied. You do not have permission to download this file.");
         if (context.mounted) _showErrorSnackBar(context, msg);
         onError?.call(msg);
         return false;
       } else if (response.statusCode == 404) {
         debugPrint("[DownloadManager] HTTP 404: ${response.request?.url ?? 'unknown URL'} - Response: ${response.body}");
-        final msg = "File or report not found (HTTP 404).";
+        final msg = _extractBackendError(response, fallback: "File or report not found (HTTP 404).");
         if (context.mounted) _showErrorSnackBar(context, msg);
         onError?.call(msg);
         return false;
       } else if (response.statusCode >= 500) {
-        final msg = "Server error (${response.statusCode}). Please retry in a moment.";
+        final msg = _extractBackendError(response, fallback: "Server error (${response.statusCode}). Please retry in a moment.");
         if (context.mounted) _showErrorSnackBar(context, msg);
         onError?.call(msg);
         return false;
       } else {
-        String errorMsg = "Download failed (HTTP ${response.statusCode})";
-        try {
-          final decoded = jsonDecode(response.body);
-          if (decoded is Map && decoded["detail"] != null) {
-            errorMsg = decoded["detail"].toString();
-          }
-        } catch (_) {}
-
+        final errorMsg = _extractBackendError(response, fallback: "Download failed (HTTP ${response.statusCode})");
         if (context.mounted) _showErrorSnackBar(context, errorMsg);
         onError?.call(errorMsg);
         return false;
@@ -254,13 +248,16 @@ class DownloadManager {
           throw Exception("Report file is empty");
         }
 
-        final contentType = response.headers['content-type'] ??
+        final contentType = (response.headers['content-type'] ??
             response.headers['Content-Type'] ??
-            'application/pdf';
+            'application/pdf').toLowerCase();
 
-        if (contentType.toLowerCase().contains('application/json')) {
+        final isJsonExpected = defaultFileName.toLowerCase().endsWith('.json');
+        final looksLikeJson = _isLikelyJson(bytes);
+
+        if ((contentType.contains('application/json') || looksLikeJson) && !isJsonExpected) {
           try {
-            final decoded = jsonDecode(response.body);
+            final decoded = jsonDecode(utf8.decode(bytes));
             if (decoded is Map) {
               if (decoded.containsKey('detail') || decoded.containsKey('error')) {
                 final err = (decoded['detail'] ?? decoded['error']).toString();
@@ -318,23 +315,17 @@ class DownloadManager {
         onError?.call("Session expired");
         return false;
       } else if (response.statusCode == 403) {
-        const msg = "Access Denied: You are not authorized to preview this report.";
+        final msg = _extractBackendError(response, fallback: "Access Denied: You are not authorized to preview this report.");
         if (context.mounted) _showErrorSnackBar(context, msg);
         onError?.call(msg);
         return false;
       } else if (response.statusCode == 404) {
-        const msg = "Report not found: Persisted report file is unavailable.";
+        final msg = _extractBackendError(response, fallback: "Report not found: Persisted report file is unavailable.");
         if (context.mounted) _showErrorSnackBar(context, msg);
         onError?.call(msg);
         return false;
       } else {
-        String msg = "Preview failed (HTTP ${response.statusCode})";
-        try {
-          final decoded = jsonDecode(response.body);
-          if (decoded is Map && decoded['detail'] != null) {
-            msg = decoded['detail'].toString();
-          }
-        } catch (_) {}
+        final msg = _extractBackendError(response, fallback: "Preview failed (HTTP ${response.statusCode})");
         if (context.mounted) _showErrorSnackBar(context, msg);
         onError?.call(msg);
         return false;
@@ -348,5 +339,35 @@ class DownloadManager {
       onLoadingChanged?.call(false);
     }
     return false;
+  }
+
+  static bool _isLikelyJson(List<int> bytes) {
+    if (bytes.isEmpty) return false;
+    int i = 0;
+    while (i < bytes.length && (bytes[i] == 32 || bytes[i] == 10 || bytes[i] == 13 || bytes[i] == 9)) {
+      i++;
+    }
+    if (i < bytes.length && (bytes[i] == 0x7B || bytes[i] == 0x5B)) { // '{' or '['
+      return true;
+    }
+    return false;
+  }
+
+  static String _extractBackendError(http.Response response, {required String fallback}) {
+    try {
+      final decoded = jsonDecode(response.body);
+      if (decoded is Map) {
+        if (decoded['detail'] != null && decoded['detail'].toString().trim().isNotEmpty) {
+          return decoded['detail'].toString();
+        }
+        if (decoded['error'] != null && decoded['error'].toString().trim().isNotEmpty) {
+          return decoded['error'].toString();
+        }
+        if (decoded['message'] != null && decoded['message'].toString().trim().isNotEmpty) {
+          return decoded['message'].toString();
+        }
+      }
+    } catch (_) {}
+    return fallback;
   }
 }

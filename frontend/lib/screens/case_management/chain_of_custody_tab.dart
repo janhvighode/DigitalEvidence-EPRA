@@ -1,7 +1,11 @@
 import 'dart:convert';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
 import '../../services/api_service.dart';
+import '../../utils/api_constants.dart';
+import '../../utils/file_download_helper.dart';
 
 class ChainOfCustodyTab extends StatefulWidget {
   final dynamic caseId;
@@ -181,16 +185,49 @@ class _ChainOfCustodyTabState extends State<ChainOfCustodyTab> {
       );
       if (response.statusCode >= 200 && response.statusCode < 300) {
         final decoded = jsonDecode(response.body);
-        if (decoded is Map<String, dynamic> && decoded["events"] is List) {
-          _timelineEvents = (decoded["events"] as List)
-              .whereType<Map>()
-              .map((e) => Map<String, dynamic>.from(e))
-              .toList();
+        List<Map<String, dynamic>> rawList = [];
+        if (decoded is Map<String, dynamic>) {
+          final events = decoded["events"] ??
+              decoded["timeline"] ??
+              decoded["activities"] ??
+              decoded["items"] ??
+              decoded["data"];
+          if (events is List) {
+            rawList = events
+                .whereType<Map>()
+                .map((e) => Map<String, dynamic>.from(e))
+                .toList();
+          }
         } else if (decoded is List) {
-          _timelineEvents = decoded
+          rawList = decoded
               .whereType<Map>()
               .map((e) => Map<String, dynamic>.from(e))
               .toList();
+        }
+
+        // Deduplicate events by event_id / id to prevent duplicate timeline events
+        final seenIds = <String>{};
+        final uniqueEvents = <Map<String, dynamic>>[];
+        for (final ev in rawList) {
+          final evId = (ev["event_id"] ??
+                  ev["id"] ??
+                  ev["external_event_id"] ??
+                  "${ev['title']}_${ev['timestamp'] ?? ev['recorded_at']}")
+              .toString();
+          if (evId.isNotEmpty) {
+            if (!seenIds.contains(evId)) {
+              seenIds.add(evId);
+              uniqueEvents.add(ev);
+            }
+          } else {
+            uniqueEvents.add(ev);
+          }
+        }
+
+        if (mounted) {
+          setState(() {
+            _timelineEvents = uniqueEvents;
+          });
         }
       }
     } catch (_) {}
@@ -268,6 +305,12 @@ class _ChainOfCustodyTabState extends State<ChainOfCustodyTab> {
         _selectedEvidence?["id"]?.toString();
     if (evId == null || evId.isEmpty) return;
 
+    final fileName = (_evidenceDetails?["file_name"] ??
+            _selectedEvidence?["file_name"] ??
+            "")
+        .toString()
+        .toLowerCase();
+
     final canonicalType = (_evidenceDetails?["canonical_type"] ??
             _evidenceDetails?["canonical_evidence_type"] ??
             _selectedEvidence?["canonical_type"] ??
@@ -277,7 +320,27 @@ class _ChainOfCustodyTabState extends State<ChainOfCustodyTab> {
         .toString()
         .toUpperCase();
 
-    if (canonicalType != "IMAGE" && !canonicalType.contains("IMAGE")) {
+    final mimeType = (_evidenceDetails?["mime_type"] ??
+            _selectedEvidence?["mime_type"] ??
+            "")
+        .toString()
+        .toLowerCase();
+
+    final previewUrl = _evidenceDetails?["preview_url"]?.toString() ??
+        _selectedEvidence?["preview_url"]?.toString();
+
+    final isImage = canonicalType == "IMAGE" ||
+        canonicalType.contains("IMAGE") ||
+        mimeType.contains("image") ||
+        fileName.endsWith(".png") ||
+        fileName.endsWith(".jpg") ||
+        fileName.endsWith(".jpeg") ||
+        fileName.endsWith(".gif") ||
+        fileName.endsWith(".webp") ||
+        fileName.endsWith(".bmp") ||
+        (previewUrl != null && previewUrl.trim().isNotEmpty);
+
+    if (!isImage) {
       if (mounted) {
         setState(() {
           _previewBytes = null;
@@ -297,24 +360,35 @@ class _ChainOfCustodyTabState extends State<ChainOfCustodyTab> {
     }
 
     try {
-      final response = await _apiService.getCaseCustodyEvidencePreview(
-        widget.caseId,
-        evId,
-      );
+      http.Response response;
+      if (previewUrl != null && previewUrl.trim().isNotEmpty) {
+        final prefs = await SharedPreferences.getInstance();
+        final accessToken = prefs.getString("access_token");
+        final uri = previewUrl.startsWith("http")
+            ? Uri.parse(previewUrl)
+            : Uri.parse(
+                "${ApiConstants.baseUrl}${previewUrl.startsWith('/') ? '' : '/'}$previewUrl",
+              );
+        response = await http.get(
+          uri,
+          headers: {
+            if (accessToken != null && accessToken.isNotEmpty)
+              "Authorization": "Bearer $accessToken",
+          },
+        );
+      } else {
+        response = await _apiService.getCaseCustodyEvidencePreview(
+          widget.caseId,
+          evId,
+        );
+      }
+
       if (response.statusCode == 200 && response.bodyBytes.isNotEmpty) {
         if (mounted) {
           setState(() {
             _previewBytes = response.bodyBytes;
             _isLoadingPreview = false;
             _isPreviewUnavailable = false;
-          });
-        }
-      } else if (response.statusCode == 404) {
-        if (mounted) {
-          setState(() {
-            _previewBytes = null;
-            _isLoadingPreview = false;
-            _isPreviewUnavailable = true;
           });
         }
       } else {
@@ -333,6 +407,71 @@ class _ChainOfCustodyTabState extends State<ChainOfCustodyTab> {
           _isLoadingPreview = false;
           _isPreviewUnavailable = true;
         });
+      }
+    }
+  }
+
+  Future<void> _handleDownloadEvidence() async {
+    final downloadUrl = _evidenceDetails?["download_url"]?.toString() ??
+        _selectedEvidence?["download_url"]?.toString();
+    final fileName = _evidenceDetails?["original_filename"]?.toString() ??
+        _evidenceDetails?["file_name"]?.toString() ??
+        _selectedEvidence?["file_name"]?.toString() ??
+        "evidence_artifact";
+    final mimeType = _evidenceDetails?["mime_type"]?.toString() ??
+        _selectedEvidence?["mime_type"]?.toString();
+
+    if (downloadUrl == null || downloadUrl.trim().isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            "Download URL not provided by backend for this evidence.",
+          ),
+        ),
+      );
+      return;
+    }
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final accessToken = prefs.getString("access_token");
+      final uri = downloadUrl.startsWith("http")
+          ? Uri.parse(downloadUrl)
+          : Uri.parse(
+              "${ApiConstants.baseUrl}${downloadUrl.startsWith('/') ? '' : '/'}$downloadUrl",
+            );
+
+      final response = await http.get(
+        uri,
+        headers: {
+          if (accessToken != null && accessToken.isNotEmpty)
+            "Authorization": "Bearer $accessToken",
+        },
+      );
+
+      if (response.statusCode >= 200 && response.statusCode < 300) {
+        downloadFileBytes(response.bodyBytes, fileName, mimeType: mimeType);
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text("Downloading $fileName...")),
+          );
+        }
+      } else {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                "Failed to download evidence (HTTP ${response.statusCode})",
+              ),
+            ),
+          );
+        }
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text("Download failed: $e")),
+        );
       }
     }
   }
@@ -633,6 +772,26 @@ class _ChainOfCustodyTabState extends State<ChainOfCustodyTab> {
           ),
         ),
         actions: [
+          if ((_evidenceDetails?["download_url"] ??
+                  _selectedEvidence?["download_url"]) !=
+              null)
+            TextButton.icon(
+              onPressed: () {
+                _handleDownloadEvidence();
+              },
+              icon: const Icon(
+                Icons.download_rounded,
+                size: 16,
+                color: royalBlue,
+              ),
+              label: const Text(
+                "Download",
+                style: TextStyle(
+                  color: royalBlue,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
           TextButton(
             onPressed: () => Navigator.of(ctx).pop(),
             child: const Text("Close"),
@@ -1436,17 +1595,53 @@ class _ChainOfCustodyTabState extends State<ChainOfCustodyTab> {
   }
 
   String _getDisplayHolder() {
-    final holder =
+    final directCustodian =
+        _evidenceDetails?["current_custodian"] ??
+        _currentCustody?["current_custodian"] ??
         _currentCustody?["current_holder_name"] ??
         _currentCustody?["current_holder"] ??
+        _currentCustody?["custodian"] ??
         _currentCustody?["holder_name"] ??
         _currentCustody?["holder"] ??
-        _currentCustody?["custodian"] ??
-        _evidenceDetails?["current_custodian"] ??
-        _evidenceDetails?["custodian"];
-    if (holder != null && holder.toString().trim().isNotEmpty) {
-      return holder.toString().trim();
+        _evidenceDetails?["custodian"] ??
+        _selectedEvidence?["current_custodian"] ??
+        _selectedEvidence?["custodian"] ??
+        _custodySummary?["current_custodian"];
+
+    if (directCustodian != null &&
+        directCustodian.toString().trim().isNotEmpty &&
+        directCustodian.toString().trim() != "Not Available" &&
+        directCustodian.toString().trim() != "N/A" &&
+        directCustodian.toString().trim() != "--" &&
+        directCustodian.toString().trim() != "—") {
+      return directCustodian.toString().trim();
     }
+
+    // For a case with no completed transfer, show the assigned Cyber Expert from the backend
+    final assignedExpert =
+        _currentCustody?["assigned_cyber_expert"] ??
+        _currentCustody?["cyber_expert_name"] ??
+        _currentCustody?["assigned_expert"] ??
+        _currentCustody?["cyber_expert"] ??
+        _custodySummary?["assigned_cyber_expert"] ??
+        _custodySummary?["cyber_expert_name"] ??
+        _custodySummary?["assigned_expert"] ??
+        _custodySummary?["cyber_expert"] ??
+        _evidenceDetails?["assigned_cyber_expert"] ??
+        widget.initialCaseSummary?["assigned_cyber_expert"] ??
+        widget.initialCaseSummary?["cyber_expert_name"] ??
+        widget.initialCaseSummary?["assigned_expert"] ??
+        widget.initialCaseSummary?["cyber_expert"];
+
+    if (assignedExpert != null &&
+        assignedExpert.toString().trim().isNotEmpty &&
+        assignedExpert.toString().trim() != "Not Available" &&
+        assignedExpert.toString().trim() != "N/A" &&
+        assignedExpert.toString().trim() != "--" &&
+        assignedExpert.toString().trim() != "—") {
+      return assignedExpert.toString().trim();
+    }
+
     return "Not Available";
   }
 
@@ -2413,16 +2608,50 @@ class _ChainOfCustodyTabState extends State<ChainOfCustodyTab> {
     final holderName = _getDisplayHolder();
     final holderRole = _getDisplayHolderRole();
     final department = _displayValue(_currentCustody?["department"]);
-    final assignedOn = _displayValue(
-      _currentCustody?["assigned_on_formatted"] ??
-          _currentCustody?["assigned_on"],
-    );
+
+    final rawAssignedOn = _currentCustody?["assigned_on_formatted"] ??
+        _currentCustody?["assigned_on"] ??
+        _currentCustody?["assigned_date"] ??
+        _currentCustody?["created_at"] ??
+        _evidenceDetails?["assigned_on_formatted"] ??
+        _evidenceDetails?["assigned_on"] ??
+        _custodySummary?["assigned_on_formatted"] ??
+        _custodySummary?["assigned_on"] ??
+        widget.initialCaseSummary?["assigned_on"] ??
+        widget.initialCaseSummary?["assigned_date"] ??
+        widget.initialCaseSummary?["created_at"];
+
+    String assignedOn = "";
+    if (rawAssignedOn != null &&
+        rawAssignedOn.toString().trim().isNotEmpty &&
+        rawAssignedOn.toString().trim() != "null" &&
+        rawAssignedOn.toString().trim() != "--" &&
+        rawAssignedOn.toString().trim() != "N/A") {
+      final s = rawAssignedOn.toString().trim();
+      final dt = DateTime.tryParse(s);
+      if (dt != null) {
+        assignedOn = "${dt.day} ${_monthName(dt.month)} ${dt.year}";
+      } else {
+        assignedOn = s;
+      }
+    }
+
     final lastAccessed = _displayValue(
       _currentCustody?["last_accessed_formatted"] ??
           _currentCustody?["last_accessed"],
     );
     final location = _displayValue(_currentCustody?["location"]);
-    final remarks = _displayValue(_currentCustody?["remarks"]);
+
+    final rawRemarks =
+        _currentCustody?["remarks"] ?? _evidenceDetails?["remarks"];
+    final remarks = (rawRemarks == null ||
+            rawRemarks.toString().trim().isEmpty ||
+            rawRemarks.toString().trim() == "--" ||
+            rawRemarks.toString().trim() == "N/A" ||
+            rawRemarks.toString().trim().toLowerCase() == "null")
+        ? ""
+        : rawRemarks.toString().trim();
+
     final status =
         _currentCustody?["custody_status"]?.toString() ?? "In Analysis";
 
@@ -2854,19 +3083,31 @@ class _ChainOfCustodyTabState extends State<ChainOfCustodyTab> {
         _selectedEvidence?["uploaded_by"] ??
         _selectedEvidence?["added_by"];
 
-    final sha256 =
+    final sha256 = _evidenceDetails?["sha256_hash"] ??
+        _evidenceDetails?["original_sha256"] ??
+        _evidenceDetails?["current_hash"] ??
         _evidenceDetails?["sha256"] ??
         _evidenceDetails?["original_hash"] ??
+        _selectedEvidence?["sha256_hash"] ??
         _selectedEvidence?["sha256"] ??
         _selectedEvidence?["calculated_hash"] ??
         _selectedEvidence?["hash"] ??
-        _currentCustody?["sha256"];
+        _currentCustody?["sha256"] ??
+        _currentCustody?["sha256_hash"];
 
     final integrityStatus =
+        _evidenceDetails?["integrity_verification_status"] ??
         _evidenceDetails?["integrity_status"] ??
+        _selectedEvidence?["verification_status"] ??
+        _selectedEvidence?["integrity_status"] ??
         _currentCustody?["integrity_status"] ??
         _currentCustody?["custody_status"] ??
         "Verified";
+
+    final downloadUrl = _evidenceDetails?["download_url"] ??
+        _selectedEvidence?["download_url"];
+    final previewUrl = _evidenceDetails?["preview_url"] ??
+        _selectedEvidence?["preview_url"];
 
     final lastAccessed =
         _evidenceDetails?["last_accessed_formatted"] ??
@@ -3065,6 +3306,38 @@ class _ChainOfCustodyTabState extends State<ChainOfCustodyTab> {
                     ),
                   ),
                 ),
+
+                if (downloadUrl != null &&
+                    downloadUrl.toString().trim().isNotEmpty) ...[
+                  const SizedBox(width: 8),
+                  OutlinedButton.icon(
+                    onPressed: _handleDownloadEvidence,
+                    icon: const Icon(
+                      Icons.download_rounded,
+                      size: 14,
+                      color: royalBlue,
+                    ),
+                    label: const Text(
+                      "Download",
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                        color: royalBlue,
+                      ),
+                    ),
+                    style: OutlinedButton.styleFrom(
+                      side: const BorderSide(color: Color(0xFFBED8FC)),
+                      backgroundColor: const Color(0xFFEFF6FF),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 8,
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                    ),
+                  ),
+                ],
               ],
             ),
           ),
@@ -3084,6 +3357,18 @@ class _ChainOfCustodyTabState extends State<ChainOfCustodyTab> {
           _custodyInfoRow("Integrity Status", _displayValue(integrityStatus)),
           _custodyInfoRow("Current Custodian", _getDisplayHolder()),
           _custodyInfoRow("Last Accessed", _displayValue(lastAccessed)),
+          if (previewUrl != null &&
+              previewUrl.toString().trim().isNotEmpty)
+            _custodyInfoRow(
+              "Preview Endpoint",
+              previewUrl.toString().trim(),
+            ),
+          if (downloadUrl != null &&
+              downloadUrl.toString().trim().isNotEmpty)
+            _custodyInfoRow(
+              "Download Endpoint",
+              downloadUrl.toString().trim(),
+            ),
         ],
       ),
     );

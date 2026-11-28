@@ -247,9 +247,7 @@ class ApiService {
         "Content-Type": "application/json",
         "Authorization": "Bearer $accessToken",
       },
-      body: jsonEncode({
-        "content": content,
-      }),
+      body: jsonEncode({"content": content}),
     );
     debugPrint("[HTTP] POST $url -> ${res.statusCode}: ${res.body}");
     return res;
@@ -1355,7 +1353,9 @@ class ApiService {
         altCaseId,
         evidenceId,
       );
-      debugPrint("[Evidence Metadata Download] Retrying with alt case ID: $altUrl");
+      debugPrint(
+        "[Evidence Metadata Download] Retrying with alt case ID: $altUrl",
+      );
       final altRes = await http.get(Uri.parse(altUrl), headers: headers);
       if (altRes.statusCode >= 200 && altRes.statusCode < 300) {
         return altRes;
@@ -1379,8 +1379,13 @@ class ApiService {
           altCaseId,
           evidenceId,
         );
-        debugPrint("[Evidence Metadata Download] Fallback Investigator (alt ID): $invAltUrl");
-        final invAltRes = await http.get(Uri.parse(invAltUrl), headers: headers);
+        debugPrint(
+          "[Evidence Metadata Download] Fallback Investigator (alt ID): $invAltUrl",
+        );
+        final invAltRes = await http.get(
+          Uri.parse(invAltUrl),
+          headers: headers,
+        );
         if (invAltRes.statusCode >= 200 && invAltRes.statusCode < 300) {
           return invAltRes;
         }
@@ -1901,7 +1906,9 @@ class ApiService {
         altCaseId,
         evidenceId,
       );
-      debugPrint("[Investigator Evidence Download] Retrying with alt ID: $altUrl");
+      debugPrint(
+        "[Investigator Evidence Download] Retrying with alt ID: $altUrl",
+      );
       final altRes = await http.get(Uri.parse(altUrl), headers: headers);
       if (altRes.statusCode >= 200 && altRes.statusCode < 300) {
         return altRes;
@@ -1922,7 +1929,10 @@ class ApiService {
           altCaseId,
           evidenceId,
         );
-        final metaAltRes = await http.get(Uri.parse(metaAltUrl), headers: headers);
+        final metaAltRes = await http.get(
+          Uri.parse(metaAltUrl),
+          headers: headers,
+        );
         if (metaAltRes.statusCode >= 200 && metaAltRes.statusCode < 300) {
           return metaAltRes;
         }
@@ -2023,11 +2033,35 @@ class ApiService {
   ) async {
     final prefs = await SharedPreferences.getInstance();
     final accessToken = prefs.getString("access_token");
+    final headers = <String, String>{
+      if (accessToken != null && accessToken.isNotEmpty)
+        "Authorization": "Bearer $accessToken",
+    };
 
-    return await http.get(
-      Uri.parse(ApiConstants.caseReportsPreviewById(caseId, reportId)),
-      headers: {"Authorization": "Bearer $accessToken"},
-    );
+    final rIdStr = reportId?.toString().trim() ?? "";
+    if (rIdStr.isNotEmpty && rIdStr != "null") {
+      final primaryUrl = ApiConstants.caseReportsPreviewById(caseId, reportId);
+      final res = await http.get(Uri.parse(primaryUrl), headers: headers);
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        return res;
+      }
+    }
+
+    // Fall back to download endpoint which triggers backend regeneration when file is missing on disk
+    final dlRes = await downloadCaseReportById(caseId, reportId);
+    if (dlRes.statusCode >= 200 && dlRes.statusCode < 300) {
+      return dlRes;
+    }
+
+    if (rIdStr.isNotEmpty && rIdStr != "null") {
+      final centPrevUrl = ApiConstants.reportPreview(rIdStr);
+      final centRes = await http.get(Uri.parse(centPrevUrl), headers: headers);
+      if (centRes.statusCode >= 200 && centRes.statusCode < 300) {
+        return centRes;
+      }
+    }
+
+    return dlRes;
   }
 
   Future<http.Response> downloadCaseReportById(
@@ -2047,34 +2081,37 @@ class ApiService {
         ? cIdStr.substring(5)
         : (cIdStr.isNotEmpty ? "CASE-$cIdStr" : "");
 
-    // 1. Primary: /cases/{caseId}/reports/download/{reportId}
-    final primaryUrl = ApiConstants.caseReportsDownloadById(caseId, reportId);
-    debugPrint("[Case Report Download] Requesting: $primaryUrl");
-    var response = await http.get(Uri.parse(primaryUrl), headers: headers);
-    if (response.statusCode >= 200 && response.statusCode < 300) {
-      return response;
-    }
-
-    // 2. Try with alternative case ID format if 404
-    if (response.statusCode == 404 && altCaseId.isNotEmpty) {
-      final altUrl = ApiConstants.caseReportsDownloadById(altCaseId, reportId);
-      debugPrint("[Case Report Download] Retrying alt case ID: $altUrl");
-      final altRes = await http.get(Uri.parse(altUrl), headers: headers);
-      if (altRes.statusCode >= 200 && altRes.statusCode < 300) {
-        return altRes;
+    // 1. Primary: /cases/{caseId}/reports/download/{reportId} (if reportId is provided)
+    if (rIdStr.isNotEmpty && rIdStr != "null") {
+      final primaryUrl = ApiConstants.caseReportsDownloadById(caseId, reportId);
+      debugPrint("[Case Report Download] Requesting: $primaryUrl");
+      final response = await http.get(Uri.parse(primaryUrl), headers: headers);
+      if (response.statusCode >= 200 && response.statusCode < 300) {
+        return response;
       }
-    }
 
-    // 3. Fallback to centralized report download /reports/{reportId}/download
-    if (response.statusCode == 404 && rIdStr.isNotEmpty && rIdStr != "null") {
-      final centUrl1 = ApiConstants.reportDownload(rIdStr);
+      // 2. Try with alternative case ID format if 404
+      if (response.statusCode == 404 && altCaseId.isNotEmpty) {
+        final altUrl = ApiConstants.caseReportsDownloadById(
+          altCaseId,
+          reportId,
+        );
+        debugPrint("[Case Report Download] Retrying alt case ID: $altUrl");
+        final altRes = await http.get(Uri.parse(altUrl), headers: headers);
+        if (altRes.statusCode >= 200 && altRes.statusCode < 300) {
+          return altRes;
+        }
+      }
+
+      // 3. Fallback to centralized report download /reports/download/{reportId} (supports auto-regeneration)
+      final centUrl1 = "${ApiConstants.baseUrl}/reports/download/$rIdStr";
       debugPrint("[Case Report Download] Fallback Centralized 1: $centUrl1");
       final centRes1 = await http.get(Uri.parse(centUrl1), headers: headers);
       if (centRes1.statusCode >= 200 && centRes1.statusCode < 300) {
         return centRes1;
       }
 
-      final centUrl2 = "${ApiConstants.baseUrl}/reports/download/$rIdStr";
+      final centUrl2 = ApiConstants.reportDownload(rIdStr);
       debugPrint("[Case Report Download] Fallback Centralized 2: $centUrl2");
       final centRes2 = await http.get(Uri.parse(centUrl2), headers: headers);
       if (centRes2.statusCode >= 200 && centRes2.statusCode < 300) {
@@ -2089,20 +2126,39 @@ class ApiService {
       }
     }
 
-    // 4. Fallback to case-level report download /reports/{caseId}/download
-    if (response.statusCode == 404 && cIdStr.isNotEmpty && cIdStr != "null") {
-      final caseReportUrl = "${ApiConstants.baseUrl}/reports/$cIdStr/download";
-      debugPrint("[Case Report Download] Fallback Case Download: $caseReportUrl");
-      final caseReportRes =
-          await http.get(Uri.parse(caseReportUrl), headers: headers);
-      if (caseReportRes.statusCode >= 200 && caseReportRes.statusCode < 300) {
-        return caseReportRes;
+    // 4. Fallback to case-level report download /reports/download/{caseId} (backend searches latest report and regenerates)
+    if (cIdStr.isNotEmpty && cIdStr != "null") {
+      final caseReportUrl1 = "${ApiConstants.baseUrl}/reports/download/$cIdStr";
+      debugPrint(
+        "[Case Report Download] Fallback Case Download 1: $caseReportUrl1",
+      );
+      final caseReportRes1 = await http.get(
+        Uri.parse(caseReportUrl1),
+        headers: headers,
+      );
+      if (caseReportRes1.statusCode >= 200 && caseReportRes1.statusCode < 300) {
+        return caseReportRes1;
       }
+
+      final caseReportUrl2 = "${ApiConstants.baseUrl}/reports/$cIdStr/download";
+      debugPrint(
+        "[Case Report Download] Fallback Case Download 2: $caseReportUrl2",
+      );
+      final caseReportRes2 = await http.get(
+        Uri.parse(caseReportUrl2),
+        headers: headers,
+      );
+      if (caseReportRes2.statusCode >= 200 && caseReportRes2.statusCode < 300) {
+        return caseReportRes2;
+      }
+
       if (altCaseId.isNotEmpty) {
         final caseReportAltUrl =
-            "${ApiConstants.baseUrl}/reports/$altCaseId/download";
-        final caseReportAltRes =
-            await http.get(Uri.parse(caseReportAltUrl), headers: headers);
+            "${ApiConstants.baseUrl}/reports/download/$altCaseId";
+        final caseReportAltRes = await http.get(
+          Uri.parse(caseReportAltUrl),
+          headers: headers,
+        );
         if (caseReportAltRes.statusCode >= 200 &&
             caseReportAltRes.statusCode < 300) {
           return caseReportAltRes;
@@ -2110,7 +2166,7 @@ class ApiService {
       }
     }
 
-    return response;
+    return http.Response('{"detail": "Report file not found"}', 404);
   }
 
   Future<http.Response> getCaseReportView(dynamic caseId) async {
@@ -2142,11 +2198,24 @@ class ApiService {
   Future<http.Response> previewReportPdf(dynamic reportOrCaseId) async {
     final prefs = await SharedPreferences.getInstance();
     final accessToken = prefs.getString("access_token");
+    final headers = <String, String>{
+      if (accessToken != null && accessToken.isNotEmpty)
+        "Authorization": "Bearer $accessToken",
+    };
 
-    return await http.get(
-      Uri.parse(ApiConstants.reportPreview(reportOrCaseId)),
-      headers: {"Authorization": "Bearer $accessToken"},
-    );
+    final idStr = reportOrCaseId?.toString().trim() ?? "";
+    if (idStr.isEmpty)
+      return http.Response('{"detail": "Report ID required"}', 400);
+
+    // 1. Try primary preview endpoint
+    final primaryUrl = ApiConstants.reportPreview(idStr);
+    final response = await http.get(Uri.parse(primaryUrl), headers: headers);
+    if (response.statusCode >= 200 && response.statusCode < 300) {
+      return response;
+    }
+
+    // 2. Fall back to download endpoint which regenerates missing report on backend
+    return await downloadReportById(idStr);
   }
 
   Future<http.Response> downloadReportById(dynamic reportId) async {
@@ -2158,23 +2227,26 @@ class ApiService {
     };
 
     final rIdStr = reportId?.toString().trim() ?? "";
-    final primaryUrl = ApiConstants.reportDownload(rIdStr);
+    if (rIdStr.isEmpty)
+      return http.Response('{"detail": "Report ID required"}', 400);
+
+    // 1. Primary: /reports/download/{id} (centralized endpoint supporting regeneration)
+    final primaryUrl = "${ApiConstants.baseUrl}/reports/download/$rIdStr";
     debugPrint("[Report Download] Requesting: $primaryUrl");
     var response = await http.get(Uri.parse(primaryUrl), headers: headers);
     if (response.statusCode >= 200 && response.statusCode < 300) {
       return response;
     }
 
-    // If 404, fallback to /reports/download/{id} and investigator route
-    if (response.statusCode == 404 && rIdStr.isNotEmpty) {
-      final altUrl1 = "${ApiConstants.baseUrl}/reports/download/$rIdStr";
-      final res1 = await http.get(Uri.parse(altUrl1), headers: headers);
-      if (res1.statusCode >= 200 && res1.statusCode < 300) return res1;
+    // 2. Fallback: /reports/{id}/download
+    final altUrl1 = ApiConstants.reportDownload(rIdStr);
+    final res1 = await http.get(Uri.parse(altUrl1), headers: headers);
+    if (res1.statusCode >= 200 && res1.statusCode < 300) return res1;
 
-      final altUrl2 = ApiConstants.investigatorReportDownload(rIdStr);
-      final res2 = await http.get(Uri.parse(altUrl2), headers: headers);
-      if (res2.statusCode >= 200 && res2.statusCode < 300) return res2;
-    }
+    // 3. Fallback: investigator route
+    final altUrl2 = ApiConstants.investigatorReportDownload(rIdStr);
+    final res2 = await http.get(Uri.parse(altUrl2), headers: headers);
+    if (res2.statusCode >= 200 && res2.statusCode < 300) return res2;
 
     return response;
   }
@@ -2349,10 +2421,7 @@ class ApiService {
         "Authorization": "Bearer $accessToken",
     };
 
-    final payload = <String, dynamic>{
-      "top_k": topK,
-      "search_mode": searchMode,
-    };
+    final payload = <String, dynamic>{"top_k": topK, "search_mode": searchMode};
     if (queryText != null && queryText.isNotEmpty) {
       payload["query_text"] = queryText;
     }
@@ -3079,10 +3148,7 @@ class ApiService {
     final url = ApiConstants.investigatorReportDownload(idStr);
     debugPrint('[Report Download] URL: $url');
 
-    var response = await http.get(
-      Uri.parse(url),
-      headers: headers,
-    );
+    var response = await http.get(Uri.parse(url), headers: headers);
 
     debugPrint('[Report Download] Status: ${response.statusCode}');
     if (response.statusCode >= 200 && response.statusCode < 300) {

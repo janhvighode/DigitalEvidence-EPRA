@@ -59,6 +59,9 @@ class _SuspectRankingScreenState extends State<SuspectRankingScreen> {
   Map<String, dynamic>? _selectedEntity;
   dynamic _selectedEntityId;
 
+  Map<String, dynamic>? _selectedEvidence;
+  dynamic _selectedEvidenceId;
+
   final ScrollController _detailScrollController = ScrollController();
 
   @override
@@ -69,8 +72,32 @@ class _SuspectRankingScreenState extends State<SuspectRankingScreen> {
       _selectedEntity = _entities.first;
       _selectedEntityId =
           _selectedEntity?["id"] ?? _selectedEntity?["entity_id"];
+      final rawEv = _selectedEntity?["linked_evidence"] ??
+          _selectedEntity?["evidence_list"];
+      if (rawEv is List && rawEv.isNotEmpty && rawEv.first is Map) {
+        _selectedEvidence = Map<String, dynamic>.from(rawEv.first);
+        _selectedEvidenceId =
+            _selectedEvidence?["evidence_id"] ?? _selectedEvidence?["id"];
+      }
     }
     _loadInitialCases();
+  }
+
+  @override
+  void didUpdateWidget(covariant SuspectRankingScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final targetId = widget.initialCaseData?["case_id"] ??
+        widget.initialCaseData?["id"] ??
+        widget.initialCaseId;
+    final oldTargetId = oldWidget.initialCaseData?["case_id"] ??
+        oldWidget.initialCaseData?["id"] ??
+        oldWidget.initialCaseId;
+
+    if (targetId != null &&
+        targetId != oldTargetId &&
+        targetId.toString() != _selectedCaseId?.toString()) {
+      _applyActiveCase(targetId, caseData: widget.initialCaseData);
+    }
   }
 
   @override
@@ -102,74 +129,148 @@ class _SuspectRankingScreenState extends State<SuspectRankingScreen> {
             .map((item) => Map<String, dynamic>.from(item))
             .toList();
       }
+    } catch (_) {
+      // Fallback if case list fetch fails
+    }
 
-      if (widget.initialCaseData != null) {
-        _selectedCase = Map<String, dynamic>.from(widget.initialCaseData!);
-        _selectedCaseId = _selectedCase?["id"] ?? _selectedCase?["case_id"];
-      } else if (widget.initialCaseId != null) {
-        _selectedCaseId = widget.initialCaseId;
+    final targetCaseId = widget.initialCaseData?["case_id"] ??
+        widget.initialCaseData?["id"] ??
+        widget.initialCaseId;
+
+    if (_assignedCases.isNotEmpty) {
+      if (targetCaseId != null) {
+        final tStr = targetCaseId.toString();
         _selectedCase = _assignedCases.firstWhere(
           (c) =>
-              c["id"] == widget.initialCaseId ||
-              c["case_id"] == widget.initialCaseId,
-          orElse: () => _assignedCases.isNotEmpty
-              ? _assignedCases.first
-              : _defaultCaseData(),
+              c["case_id"]?.toString() == tStr ||
+              c["id"]?.toString() == tStr,
+          orElse: () => widget.initialCaseData != null
+              ? Map<String, dynamic>.from(widget.initialCaseData!)
+              : _assignedCases.first,
         );
-      } else if (_assignedCases.isNotEmpty) {
-        _selectedCase = _assignedCases.first;
-        _selectedCaseId = _selectedCase?["id"] ?? _selectedCase?["case_id"];
+      } else if (widget.initialCaseData != null) {
+        _selectedCase = Map<String, dynamic>.from(widget.initialCaseData!);
       } else {
-        _selectedCase = _defaultCaseData();
-        _selectedCaseId = _selectedCase?["id"] ?? 1024;
+        _selectedCase = _assignedCases.first;
       }
-    } catch (_) {
-      if (_selectedCase == null) {
-        _selectedCase = _defaultCaseData();
-        _selectedCaseId = _selectedCase?["id"] ?? 1024;
+    } else if (widget.initialCaseData != null) {
+      _selectedCase = Map<String, dynamic>.from(widget.initialCaseData!);
+    } else if (widget.initialCaseId != null) {
+      _selectedCase = {
+        "id": widget.initialCaseId,
+        "case_id": widget.initialCaseId.toString(),
+        "case_name": "Case ${widget.initialCaseId}",
+        "title": "Case ${widget.initialCaseId}",
+      };
+    } else {
+      _selectedCase = null;
+    }
+
+    if (_selectedCase != null) {
+      _selectedCaseId = _selectedCase?["case_id"] ?? _selectedCase?["id"];
+      if (!_assignedCases.any((c) =>
+          (c["case_id"] != null &&
+              c["case_id"] == _selectedCase!["case_id"]) ||
+          (c["id"] != null && c["id"] == _selectedCase!["id"]))) {
+        _assignedCases.insert(0, _selectedCase!);
       }
-    } finally {
-      if (mounted) {
-        if (widget.initialEntities != null &&
-            widget.initialEntities!.isNotEmpty) {
-          _entities = List<Map<String, dynamic>>.from(widget.initialEntities!);
-          _selectedEntity = _entities.first;
-          _selectedEntityId =
-              _selectedEntity?["id"] ?? _selectedEntity?["entity_id"];
-        }
-        setState(() {
-          _isLoadingCases = false;
-        });
-        if (_selectedCaseId != null &&
-            (widget.initialEntities == null ||
-                widget.initialEntities!.isEmpty)) {
-          _loadSuspectRankingData(_selectedCaseId);
-        }
+    }
+
+    if (mounted) {
+      if (widget.initialEntities != null &&
+          widget.initialEntities!.isNotEmpty) {
+        _entities = List<Map<String, dynamic>>.from(widget.initialEntities!);
+        _selectedEntity = _entities.first;
+        _selectedEntityId =
+            _selectedEntity?["id"] ?? _selectedEntity?["entity_id"];
+      }
+      setState(() {
+        _isLoadingCases = false;
+      });
+      if (_selectedCaseId != null &&
+          (widget.initialEntities == null || widget.initialEntities!.isEmpty)) {
+        _loadSuspectRankingData(_selectedCaseId);
       }
     }
   }
 
-  Map<String, dynamic> _defaultCaseData() {
-    return {
-      "id": 1024,
-      "case_id": "C-1024",
-      "case_name": "Online Financial Fraud",
-      "crime_type": "Financial Fraud",
-      "priority": "High",
-      "status": "Pending",
-    };
+  void _applyActiveCase(dynamic targetCaseId, {Map<String, dynamic>? caseData}) {
+    if (targetCaseId == null) return;
+
+    // STEP 6: Clear stale data immediately upon case switch
+    setState(() {
+      _summary = null;
+      _entities = [];
+      _selectedEntity = null;
+      _selectedEntityId = null;
+      _selectedEvidence = null;
+      _selectedEvidenceId = null;
+      _errorMessage = null;
+      _detailErrorMessage = null;
+    });
+
+    final tStr = targetCaseId.toString();
+    Map<String, dynamic>? matched;
+    if (_assignedCases.isNotEmpty) {
+      matched = _assignedCases.firstWhere(
+        (c) =>
+            c["case_id"]?.toString() == tStr ||
+            c["id"]?.toString() == tStr,
+        orElse: () => caseData != null
+            ? Map<String, dynamic>.from(caseData)
+            : <String, dynamic>{},
+      );
+    } else if (caseData != null) {
+      matched = Map<String, dynamic>.from(caseData);
+    }
+
+    if (matched != null && matched.isNotEmpty) {
+      _selectedCase = matched;
+      _selectedCaseId = matched["case_id"] ?? matched["id"] ?? targetCaseId;
+      if (!_assignedCases.any((c) =>
+          (c["case_id"] != null &&
+              c["case_id"] == _selectedCase!["case_id"]) ||
+          (c["id"] != null && c["id"] == _selectedCase!["id"]))) {
+        _assignedCases.insert(0, _selectedCase!);
+      }
+    } else {
+      _selectedCaseId = targetCaseId;
+      _selectedCase = {
+        "id": targetCaseId,
+        "case_id": targetCaseId.toString(),
+        "case_name": "Case $targetCaseId",
+        "title": "Case $targetCaseId",
+      };
+      if (!_assignedCases.any((c) =>
+          (c["case_id"] != null &&
+              c["case_id"] == _selectedCase!["case_id"]) ||
+          (c["id"] != null && c["id"] == _selectedCase!["id"]))) {
+        _assignedCases.insert(0, _selectedCase!);
+      }
+    }
+
+    _loadSuspectRankingData(_selectedCaseId);
   }
 
   Future<void> _loadSuspectRankingData(dynamic caseId) async {
     if (caseId == null) return;
 
+    final apiCaseId =
+        _selectedCase?["case_id"] ?? _selectedCase?["id"] ?? caseId;
+
     setState(() {
       _isLoadingSummary = true;
       _isLoadingEntities = true;
       _errorMessage = null;
+      _summary = null;
+      _entities = [];
+      _selectedEntity = null;
+      _selectedEntityId = null;
+      _selectedEvidence = null;
+      _selectedEvidenceId = null;
     });
 
-    await Future.wait([_fetchSummary(caseId), _fetchEntities(caseId)]);
+    await Future.wait([_fetchSummary(apiCaseId), _fetchEntities(apiCaseId)]);
 
     if (mounted) {
       setState(() {
@@ -191,9 +292,32 @@ class _SuspectRankingScreenState extends State<SuspectRankingScreen> {
             });
           }
         }
+      } else if (response.statusCode == 401 || response.statusCode == 403) {
+        if (mounted) {
+          setState(() {
+            _errorMessage = "Unauthorized access. Please log in again.";
+          });
+        }
+      } else if (response.statusCode == 404) {
+        if (mounted) {
+          setState(() {
+            _errorMessage = "Case or ranking summary not found (HTTP 404).";
+          });
+        }
+      } else {
+        if (mounted) {
+          setState(() {
+            _errorMessage =
+                "Failed to fetch summary (HTTP ${response.statusCode})";
+          });
+        }
       }
-    } catch (_) {
-      // Summary error is non-fatal; frontend will compute summary cards from entities
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _errorMessage = "Failed to connect to backend: $e";
+        });
+      }
     }
   }
 
@@ -216,6 +340,11 @@ class _SuspectRankingScreenState extends State<SuspectRankingScreen> {
               .toList();
         } else if (decoded is Map && decoded["suspects"] is List) {
           items = (decoded["suspects"] as List)
+              .whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList();
+        } else if (decoded is Map && decoded["ranked_entities"] is List) {
+          items = (decoded["ranked_entities"] as List)
               .whereType<Map>()
               .map((e) => Map<String, dynamic>.from(e))
               .toList();
@@ -243,6 +372,19 @@ class _SuspectRankingScreenState extends State<SuspectRankingScreen> {
             }
           });
         }
+      } else if (response.statusCode == 401 || response.statusCode == 403) {
+        if (mounted) {
+          setState(() {
+            _errorMessage = "Unauthorized access. Please log in again.";
+          });
+        }
+      } else if (response.statusCode == 404) {
+        if (mounted) {
+          setState(() {
+            _errorMessage =
+                "Case not found or ranking data unavailable (HTTP 404).";
+          });
+        }
       } else {
         if (mounted) {
           setState(() {
@@ -254,7 +396,7 @@ class _SuspectRankingScreenState extends State<SuspectRankingScreen> {
     } catch (e) {
       if (mounted) {
         setState(() {
-          _errorMessage = e.toString();
+          _errorMessage = "Failed to connect to backend: $e";
         });
       }
     }
@@ -277,14 +419,26 @@ class _SuspectRankingScreenState extends State<SuspectRankingScreen> {
       _selectedEntityId = entityId;
       _isLoadingDetail = true;
       _detailErrorMessage = null;
+      _selectedEvidence = null;
+      _selectedEvidenceId = null;
       if (localMatch.isNotEmpty) {
         _selectedEntity = Map<String, dynamic>.from(localMatch);
+        final rawEv = _selectedEntity!["linked_evidence"] ??
+            _selectedEntity!["evidence_list"];
+        if (rawEv is List && rawEv.isNotEmpty && rawEv.first is Map) {
+          _selectedEvidence = Map<String, dynamic>.from(rawEv.first);
+          _selectedEvidenceId =
+              _selectedEvidence?["evidence_id"] ?? _selectedEvidence?["id"];
+        }
       }
     });
 
+    final apiCaseId =
+        _selectedCase?["case_id"] ?? _selectedCase?["id"] ?? _selectedCaseId;
+
     try {
       final response = await _apiService.getCasePossibleEntityDetail(
-        _selectedCaseId,
+        apiCaseId,
         entityId,
       );
       if (response.statusCode == 200 && response.body.isNotEmpty) {
@@ -297,6 +451,15 @@ class _SuspectRankingScreenState extends State<SuspectRankingScreen> {
                 ...decoded,
               };
               _isLoadingDetail = false;
+              final rawEv = _selectedEntity!["linked_evidence"] ??
+                  _selectedEntity!["evidence_list"];
+              if (rawEv is List && rawEv.isNotEmpty && rawEv.first is Map) {
+                if (_selectedEvidence == null) {
+                  _selectedEvidence = Map<String, dynamic>.from(rawEv.first);
+                  _selectedEvidenceId = _selectedEvidence?["evidence_id"] ??
+                      _selectedEvidence?["id"];
+                }
+              }
             });
           }
           return;
@@ -316,6 +479,9 @@ class _SuspectRankingScreenState extends State<SuspectRankingScreen> {
   Future<void> _generateSuspectRanking() async {
     if (_selectedCaseId == null || _isProcessing) return;
 
+    final apiCaseId =
+        _selectedCase?["case_id"] ?? _selectedCase?["id"] ?? _selectedCaseId;
+
     setState(() {
       _isProcessing = true;
       _errorMessage = null;
@@ -323,7 +489,7 @@ class _SuspectRankingScreenState extends State<SuspectRankingScreen> {
 
     try {
       final response = await _apiService.processCasePossibleEntities(
-        _selectedCaseId,
+        apiCaseId,
       );
 
       if (response.statusCode == 200 || response.statusCode == 201) {
@@ -572,28 +738,38 @@ class _SuspectRankingScreenState extends State<SuspectRankingScreen> {
     if (_summary != null) {
       switch (category) {
         case "Email Address":
-          if (_summary!["email_addresses"] is int) {
-            return _summary!["email_addresses"];
+          final v = _summary!["email_addresses"];
+          if (v != null) {
+            final parsed = int.tryParse(v.toString());
+            if (parsed != null) return parsed;
           }
           break;
         case "IP Address":
-          if (_summary!["ip_addresses"] is int) {
-            return _summary!["ip_addresses"];
+          final v = _summary!["ip_addresses"];
+          if (v != null) {
+            final parsed = int.tryParse(v.toString());
+            if (parsed != null) return parsed;
           }
           break;
         case "Crypto Wallet":
-          if (_summary!["wallet_addresses"] is int) {
-            return _summary!["wallet_addresses"];
+          final v = _summary!["wallet_addresses"];
+          if (v != null) {
+            final parsed = int.tryParse(v.toString());
+            if (parsed != null) return parsed;
           }
           break;
         case "Account ID":
-          if (_summary!["account_ids"] is int) {
-            return _summary!["account_ids"];
+          final v = _summary!["account_ids"];
+          if (v != null) {
+            final parsed = int.tryParse(v.toString());
+            if (parsed != null) return parsed;
           }
           break;
         case "Other Entity":
-          if (_summary!["other_entities"] is int) {
-            return _summary!["other_entities"];
+          final v = _summary!["other_entities"];
+          if (v != null) {
+            final parsed = int.tryParse(v.toString());
+            if (parsed != null) return parsed;
           }
           break;
       }
@@ -605,32 +781,47 @@ class _SuspectRankingScreenState extends State<SuspectRankingScreen> {
         switch (category) {
           case "Email Address":
             final v = dist["EMAIL"] ?? dist["Email Address"] ?? dist["email"];
-            if (v is int) return v;
+            if (v != null) {
+              final parsed = int.tryParse(v.toString());
+              if (parsed != null) return parsed;
+            }
             break;
           case "IP Address":
             final v = dist["IP"] ??
                 dist["IP Address"] ??
                 dist["NETWORK"] ??
                 dist["ip"];
-            if (v is int) return v;
+            if (v != null) {
+              final parsed = int.tryParse(v.toString());
+              if (parsed != null) return parsed;
+            }
             break;
           case "Crypto Wallet":
             final v = dist["WALLET"] ??
                 dist["Crypto Wallet"] ??
                 dist["CRYPTO"] ??
                 dist["wallet"];
-            if (v is int) return v;
+            if (v != null) {
+              final parsed = int.tryParse(v.toString());
+              if (parsed != null) return parsed;
+            }
             break;
           case "Account ID":
             final v = dist["ACCOUNT"] ??
                 dist["Account ID"] ??
                 dist["BANK"] ??
                 dist["account"];
-            if (v is int) return v;
+            if (v != null) {
+              final parsed = int.tryParse(v.toString());
+              if (parsed != null) return parsed;
+            }
             break;
           case "Other Entity":
             final v = dist["OTHER"] ?? dist["Other Entity"] ?? dist["other"];
-            if (v is int) return v;
+            if (v != null) {
+              final parsed = int.tryParse(v.toString());
+              if (parsed != null) return parsed;
+            }
             break;
         }
       }
@@ -989,7 +1180,34 @@ class _SuspectRankingScreenState extends State<SuspectRankingScreen> {
                   ),
                   child: DropdownButtonHideUnderline(
                     child: DropdownButton<dynamic>(
-                      value: _selectedCaseId,
+                      value: _assignedCases.any((c) =>
+                              (c["case_id"] ?? c["id"]) == _selectedCaseId ||
+                              c["case_id"]?.toString() ==
+                                  _selectedCaseId?.toString() ||
+                              c["id"]?.toString() ==
+                                  _selectedCaseId?.toString())
+                          ? (_assignedCases.firstWhere(
+                              (c) =>
+                                  (c["case_id"] ?? c["id"]) ==
+                                      _selectedCaseId ||
+                                  c["case_id"]?.toString() ==
+                                      _selectedCaseId?.toString() ||
+                                  c["id"]?.toString() ==
+                                      _selectedCaseId?.toString(),
+                            )["case_id"] ??
+                            _assignedCases.firstWhere(
+                              (c) =>
+                                  (c["case_id"] ?? c["id"]) ==
+                                      _selectedCaseId ||
+                                  c["case_id"]?.toString() ==
+                                      _selectedCaseId?.toString() ||
+                                  c["id"]?.toString() ==
+                                      _selectedCaseId?.toString(),
+                            )["id"])
+                          : (_assignedCases.isNotEmpty
+                              ? (_assignedCases.first["case_id"] ??
+                                  _assignedCases.first["id"])
+                              : null),
                       isExpanded: true,
                       icon: const Icon(
                         Icons.keyboard_arrow_down_rounded,
@@ -997,12 +1215,13 @@ class _SuspectRankingScreenState extends State<SuspectRankingScreen> {
                         size: 20,
                       ),
                       items: _assignedCases.map((c) {
-                        final id = c["id"] ?? c["case_id"];
-                        final code = c["case_id"] ?? id.toString();
+                        final val = c["case_id"] ?? c["id"];
+                        final code =
+                            (c["case_id"] ?? c["id"] ?? "").toString();
                         final name =
                             c["case_name"] ?? c["title"] ?? "Case $code";
                         return DropdownMenuItem<dynamic>(
-                          value: id,
+                          value: val,
                           child: Text(
                             "$code — $name",
                             style: const TextStyle(
@@ -1016,15 +1235,7 @@ class _SuspectRankingScreenState extends State<SuspectRankingScreen> {
                       }).toList(),
                       onChanged: (newId) {
                         if (newId != null && newId != _selectedCaseId) {
-                          final found = _assignedCases.firstWhere(
-                            (c) => (c["id"] ?? c["case_id"]) == newId,
-                            orElse: () => {},
-                          );
-                          setState(() {
-                            _selectedCaseId = newId;
-                            _selectedCase = found;
-                          });
-                          _loadSuspectRankingData(newId);
+                          _applyActiveCase(newId);
                         }
                       },
                     ),
@@ -1343,7 +1554,7 @@ class _SuspectRankingScreenState extends State<SuspectRankingScreen> {
   // ============================================================
 
   Widget _buildOverviewTabContent(bool isMobile) {
-    if (_isLoadingEntities && _entities.isEmpty) {
+    if ((_isLoadingEntities || _isLoadingSummary) && _entities.isEmpty) {
       return Container(
         height: 300,
         alignment: Alignment.center,
@@ -1359,6 +1570,10 @@ class _SuspectRankingScreenState extends State<SuspectRankingScreen> {
           ],
         ),
       );
+    }
+
+    if (_errorMessage != null && _entities.isEmpty) {
+      return _buildErrorStateCard();
     }
 
     if (_entities.isEmpty) {
@@ -1405,6 +1620,92 @@ class _SuspectRankingScreenState extends State<SuspectRankingScreen> {
         // Selected Entity Details Section
         _buildEntityDetailsSection(isMobile),
       ],
+    );
+  }
+
+  Widget _buildErrorStateCard() {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 48),
+      decoration: BoxDecoration(
+        color: const Color(0xFFFEF2F2),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: const Color(0xFFFCA5A5)),
+        boxShadow: [
+          BoxShadow(
+            color: const Color(0xFFDC2626).withValues(alpha: 0.04),
+            blurRadius: 14,
+            offset: const Offset(0, 3),
+          ),
+        ],
+      ),
+      child: Center(
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Container(
+              padding: const EdgeInsets.all(18),
+              decoration: const BoxDecoration(
+                color: Color(0xFFFEE2E2),
+                shape: BoxShape.circle,
+              ),
+              child: const Icon(
+                Icons.error_outline_rounded,
+                color: Color(0xFFDC2626),
+                size: 42,
+              ),
+            ),
+            const SizedBox(height: 18),
+            const Text(
+              "Failed to Load Suspect Ranking",
+              style: TextStyle(
+                color: Color(0xFF991B1B),
+                fontSize: 18,
+                fontWeight: FontWeight.w800,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              _errorMessage ??
+                  "An error occurred while fetching suspect ranking from the server.",
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                color: Color(0xFFB91C1C),
+                fontSize: 13.5,
+                height: 1.4,
+              ),
+            ),
+            const SizedBox(height: 22),
+            ElevatedButton.icon(
+              onPressed: () {
+                if (_selectedCaseId != null) {
+                  _loadSuspectRankingData(_selectedCaseId);
+                }
+              },
+              icon: const Icon(
+                Icons.refresh_rounded,
+                color: Colors.white,
+                size: 16,
+              ),
+              label: const Text(
+                "Retry",
+                style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+              ),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: const Color(0xFFDC2626),
+                foregroundColor: Colors.white,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 20,
+                  vertical: 12,
+                ),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(8),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -2785,157 +3086,502 @@ class _SuspectRankingScreenState extends State<SuspectRankingScreen> {
                               ),
                             ),
                           )
-                        : Container(
-                            decoration: BoxDecoration(
-                              color: Colors.white,
-                              borderRadius: BorderRadius.circular(10),
-                              border: Border.all(
-                                color: const Color(0xFFBAE6FD),
-                              ),
-                            ),
-                            child: ClipRRect(
-                              borderRadius: BorderRadius.circular(10),
-                              child: SingleChildScrollView(
-                                scrollDirection: Axis.horizontal,
-                                child: DataTable(
-                                  headingRowColor: WidgetStateProperty.all(
-                                    const Color(0xFFE0F2FE),
+                        : Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Container(
+                                decoration: BoxDecoration(
+                                  color: Colors.white,
+                                  borderRadius: BorderRadius.circular(10),
+                                  border: Border.all(
+                                    color: const Color(0xFFBAE6FD),
                                   ),
-                                  headingTextStyle: const TextStyle(
-                                    fontWeight: FontWeight.w800,
-                                    fontSize: 11.5,
-                                    color: Color(0xFF0369A1),
-                                  ),
-                                  columnSpacing: 22,
-                                  columns: const [
-                                    DataColumn(label: Text("Evidence Name")),
-                                    DataColumn(label: Text("Evidence ID")),
-                                    DataColumn(label: Text("Evidence Type")),
-                                    DataColumn(
-                                      label: Text("Evidence EPRA Score"),
-                                    ),
-                                    DataColumn(label: Text("Priority")),
-                                  ],
-                                  rows: linkedEvidence.map((ev) {
-                                    final name =
-                                        (ev["file_name"] ??
-                                                ev["evidence_name"] ??
-                                                ev["name"] ??
-                                                "—")
-                                            .toString();
-                                    final id =
-                                        (ev["evidence_id"] ?? ev["id"] ?? "—")
-                                            .toString();
-                                    final type = _canonicalEvidenceType(
-                                      ev["evidence_type"] ??
-                                          ev["file_type"] ??
-                                          ev["type"],
-                                      ev["file_name"] ?? ev["evidence_name"],
-                                    );
-                                    final sc = _formatScore(
-                                      ev["epra_score"] ?? ev["score"],
-                                    );
-                                    final prio = (ev["priority"] ?? "—")
-                                        .toString()
-                                        .toUpperCase();
+                                ),
+                                child: ClipRRect(
+                                  borderRadius: BorderRadius.circular(10),
+                                  child: SingleChildScrollView(
+                                    scrollDirection: Axis.horizontal,
+                                    child: DataTable(
+                                      showCheckboxColumn: false,
+                                      headingRowColor: WidgetStateProperty.all(
+                                        const Color(0xFFE0F2FE),
+                                      ),
+                                      headingTextStyle: const TextStyle(
+                                        fontWeight: FontWeight.w800,
+                                        fontSize: 11.5,
+                                        color: Color(0xFF0369A1),
+                                      ),
+                                      columnSpacing: 22,
+                                      columns: const [
+                                        DataColumn(label: Text("Evidence Name")),
+                                        DataColumn(label: Text("Evidence ID")),
+                                        DataColumn(label: Text("Evidence Type")),
+                                        DataColumn(
+                                          label: Text("Evidence EPRA Score"),
+                                        ),
+                                        DataColumn(label: Text("Priority")),
+                                        DataColumn(label: Text("Action")),
+                                      ],
+                                      rows: linkedEvidence.map((ev) {
+                                        final name =
+                                            (ev["file_name"] ??
+                                                    ev["evidence_name"] ??
+                                                    ev["name"] ??
+                                                    "—")
+                                                .toString();
+                                        final id =
+                                            (ev["evidence_id"] ?? ev["id"] ?? "—")
+                                                .toString();
+                                        final type = _canonicalEvidenceType(
+                                          ev["evidence_type"] ??
+                                              ev["file_type"] ??
+                                              ev["type"],
+                                          ev["file_name"] ?? ev["evidence_name"],
+                                        );
+                                        final sc = _formatScore(
+                                          ev["epra_score"] ?? ev["score"],
+                                        );
+                                        final prio = (ev["priority"] ?? "—")
+                                            .toString()
+                                            .toUpperCase();
+                                        final isEvSelected = _selectedEvidenceId != null
+                                            ? _selectedEvidenceId.toString() == id
+                                            : (_selectedEvidence != null &&
+                                                (_selectedEvidence!["evidence_id"]?.toString() == id ||
+                                                    _selectedEvidence!["id"]?.toString() == id));
 
-                                    return DataRow(
-                                      cells: [
-                                        DataCell(
-                                          Row(
-                                            mainAxisSize: MainAxisSize.min,
-                                            children: [
-                                              const Icon(
-                                                Icons.description_outlined,
-                                                size: 16,
-                                                color: royalBlue,
-                                              ),
-                                              const SizedBox(width: 6),
-                                              ConstrainedBox(
-                                                constraints:
-                                                    const BoxConstraints(
-                                                      maxWidth: 240,
-                                                    ),
-                                                child: Text(
-                                                  name,
-                                                  style: const TextStyle(
-                                                    fontSize: 12.5,
-                                                    fontWeight: FontWeight.w600,
-                                                    color: navyText,
+                                        return DataRow(
+                                          selected: isEvSelected,
+                                          onSelectChanged: (_) {
+                                            setState(() {
+                                              if (isEvSelected) {
+                                                _selectedEvidence = null;
+                                                _selectedEvidenceId = null;
+                                              } else {
+                                                _selectedEvidence =
+                                                    Map<String, dynamic>.from(ev);
+                                                _selectedEvidenceId = id;
+                                              }
+                                            });
+                                          },
+                                          cells: [
+                                            DataCell(
+                                              Row(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  Icon(
+                                                    Icons.description_outlined,
+                                                    size: 16,
+                                                    color: isEvSelected
+                                                        ? const Color(0xFF0284C7)
+                                                        : royalBlue,
                                                   ),
-                                                  overflow:
-                                                      TextOverflow.ellipsis,
+                                                  const SizedBox(width: 6),
+                                                  ConstrainedBox(
+                                                    constraints:
+                                                        const BoxConstraints(
+                                                          maxWidth: 240,
+                                                        ),
+                                                    child: Text(
+                                                      name,
+                                                      style: TextStyle(
+                                                        fontSize: 12.5,
+                                                        fontWeight: FontWeight.w600,
+                                                        color: isEvSelected
+                                                            ? const Color(0xFF0369A1)
+                                                            : navyText,
+                                                      ),
+                                                      overflow:
+                                                          TextOverflow.ellipsis,
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
+                                            DataCell(
+                                              Text(
+                                                id,
+                                                style: const TextStyle(
+                                                  fontSize: 12,
+                                                  color: darkText,
                                                 ),
                                               ),
-                                            ],
-                                          ),
-                                        ),
-                                        DataCell(
-                                          Text(
-                                            id,
-                                            style: const TextStyle(
-                                              fontSize: 12,
-                                              color: darkText,
                                             ),
-                                          ),
-                                        ),
-                                        DataCell(
-                                          Text(
-                                            type,
-                                            style: const TextStyle(
-                                              fontSize: 12,
-                                              color: darkText,
-                                            ),
-                                          ),
-                                        ),
-                                        DataCell(
-                                          Container(
-                                            padding: const EdgeInsets.symmetric(
-                                              horizontal: 8,
-                                              vertical: 3,
-                                            ),
-                                            decoration: BoxDecoration(
-                                              color: const Color(0xFFEFF6FF),
-                                              borderRadius:
-                                                  BorderRadius.circular(5),
-                                            ),
-                                            child: Text(
-                                              sc,
-                                              style: const TextStyle(
-                                                color: royalBlue,
-                                                fontSize: 11.5,
-                                                fontWeight: FontWeight.w800,
+                                            DataCell(
+                                              Text(
+                                                type,
+                                                style: const TextStyle(
+                                                  fontSize: 12,
+                                                  color: darkText,
+                                                ),
                                               ),
                                             ),
-                                          ),
-                                        ),
-                                        DataCell(
-                                          Text(
-                                            prio,
-                                            style: TextStyle(
-                                              fontSize: 11.5,
-                                              fontWeight: FontWeight.w700,
-                                              color:
-                                                  prio == "HIGH" ||
-                                                      prio == "CRITICAL"
-                                                  ? const Color(0xFFDC2626)
-                                                  : prio == "MEDIUM"
-                                                  ? const Color(0xFFD97706)
-                                                  : royalBlue,
+                                            DataCell(
+                                              Container(
+                                                padding: const EdgeInsets.symmetric(
+                                                  horizontal: 8,
+                                                  vertical: 3,
+                                                ),
+                                                decoration: BoxDecoration(
+                                                  color: const Color(0xFFEFF6FF),
+                                                  borderRadius:
+                                                      BorderRadius.circular(5),
+                                                ),
+                                                child: Text(
+                                                  sc,
+                                                  style: const TextStyle(
+                                                    color: royalBlue,
+                                                    fontSize: 11.5,
+                                                    fontWeight: FontWeight.w800,
+                                                  ),
+                                                ),
+                                              ),
                                             ),
-                                          ),
-                                        ),
-                                      ],
-                                    );
-                                  }).toList(),
+                                            DataCell(
+                                              Text(
+                                                prio,
+                                                style: TextStyle(
+                                                  fontSize: 11.5,
+                                                  fontWeight: FontWeight.w700,
+                                                  color:
+                                                      prio == "HIGH" ||
+                                                          prio == "CRITICAL"
+                                                      ? const Color(0xFFDC2626)
+                                                      : prio == "MEDIUM"
+                                                      ? const Color(0xFFD97706)
+                                                      : royalBlue,
+                                                ),
+                                              ),
+                                            ),
+                                            DataCell(
+                                              OutlinedButton.icon(
+                                                icon: Icon(
+                                                  isEvSelected
+                                                      ? Icons.check_circle_rounded
+                                                      : Icons.visibility_outlined,
+                                                  size: 13,
+                                                  color: isEvSelected
+                                                      ? const Color(0xFF0284C7)
+                                                      : const Color(0xFF475569),
+                                                ),
+                                                label: Text(
+                                                  isEvSelected ? "Selected" : "Details",
+                                                  style: TextStyle(
+                                                    fontSize: 11,
+                                                    fontWeight: FontWeight.w700,
+                                                    color: isEvSelected
+                                                        ? const Color(0xFF0284C7)
+                                                        : const Color(0xFF475569),
+                                                  ),
+                                                ),
+                                                style: OutlinedButton.styleFrom(
+                                                  padding: const EdgeInsets.symmetric(
+                                                    horizontal: 8,
+                                                    vertical: 2,
+                                                  ),
+                                                  side: BorderSide(
+                                                    color: isEvSelected
+                                                        ? const Color(0xFF0284C7)
+                                                        : const Color(0xFFCBD5E1),
+                                                  ),
+                                                  backgroundColor: isEvSelected
+                                                      ? const Color(0xFFE0F2FE)
+                                                      : Colors.white,
+                                                  shape: RoundedRectangleBorder(
+                                                    borderRadius:
+                                                        BorderRadius.circular(6),
+                                                  ),
+                                                ),
+                                                onPressed: () {
+                                                  setState(() {
+                                                    if (isEvSelected) {
+                                                      _selectedEvidence = null;
+                                                      _selectedEvidenceId = null;
+                                                    } else {
+                                                      _selectedEvidence =
+                                                          Map<String, dynamic>.from(ev);
+                                                      _selectedEvidenceId = id;
+                                                    }
+                                                  });
+                                                },
+                                              ),
+                                            ),
+                                          ],
+                                        );
+                                      }).toList(),
+                                    ),
+                                  ),
                                 ),
                               ),
-                            ),
+
+                              // Visible Selected Evidence Details at the bottom
+                              if (_selectedEvidence != null || linkedEvidence.isNotEmpty) ...[
+                                const SizedBox(height: 14),
+                                _buildSelectedEvidenceDetailsCard(
+                                  _selectedEvidence ?? linkedEvidence.first,
+                                  isMobile,
+                                ),
+                              ],
+                            ],
                           ),
                   ),
                 ],
               ),
             ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSelectedEvidenceDetailsCard(
+    Map<String, dynamic> ev,
+    bool isMobile,
+  ) {
+    final name = (ev["file_name"] ?? ev["evidence_name"] ?? ev["name"] ?? "—")
+        .toString();
+    final id = (ev["evidence_id"] ?? ev["id"] ?? "—").toString();
+    final type = _canonicalEvidenceType(
+      ev["evidence_type"] ?? ev["file_type"] ?? ev["type"],
+      ev["file_name"] ?? ev["evidence_name"],
+    );
+    final score = _formatScore(ev["epra_score"] ?? ev["score"]);
+    final prio = (ev["priority"] ?? "—").toString().toUpperCase();
+    final suspectName = _selectedEntity != null
+        ? _getEntityIdentifier(_selectedEntity!)
+        : "—";
+    final suspectRank = _selectedEntity != null
+        ? "#${_selectedEntity!["rank"] ?? '—'}"
+        : "—";
+
+    return Container(
+      width: double.infinity,
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: const Color(0xFF38BDF8), width: 1.5),
+        boxShadow: [
+          BoxShadow(
+            color: const Color(0xFF0284C7).withValues(alpha: 0.08),
+            blurRadius: 10,
+            offset: const Offset(0, 3),
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            decoration: const BoxDecoration(
+              color: Color(0xFFE0F2FE),
+              borderRadius: BorderRadius.vertical(top: Radius.circular(10.5)),
+              border: Border(bottom: BorderSide(color: Color(0xFFBAE6FD))),
+            ),
+            child: Row(
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(6),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF0284C7),
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                  child: const Icon(
+                    Icons.description_rounded,
+                    color: Colors.white,
+                    size: 16,
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          const Text(
+                            "Selected Evidence Details",
+                            style: TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w800,
+                              color: Color(0xFF0369A1),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF0284C7),
+                              borderRadius: BorderRadius.circular(4),
+                            ),
+                            child: const Text(
+                              "INSPECTING",
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 9.5,
+                                fontWeight: FontWeight.w800,
+                                letterSpacing: 0.5,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        name,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: navyText,
+                        ),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ],
+                  ),
+                ),
+                if (_selectedEvidence != null)
+                  IconButton(
+                    icon: const Icon(
+                      Icons.close_rounded,
+                      size: 18,
+                      color: Color(0xFF0369A1),
+                    ),
+                    tooltip: "Deselect Evidence",
+                    onPressed: () {
+                      setState(() {
+                        _selectedEvidence = null;
+                        _selectedEvidenceId = null;
+                      });
+                    },
+                  ),
+              ],
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Wrap(
+                  spacing: 12,
+                  runSpacing: 10,
+                  children: [
+                    _evidenceDetailItem(
+                      "Evidence ID",
+                      id,
+                      Icons.tag_rounded,
+                      const Color(0xFF0F172A),
+                    ),
+                    _evidenceDetailItem(
+                      "File Name",
+                      name,
+                      Icons.insert_drive_file_outlined,
+                      navyText,
+                    ),
+                    _evidenceDetailItem(
+                      "Evidence Type",
+                      type,
+                      Icons.category_outlined,
+                      const Color(0xFF0284C7),
+                    ),
+                    _evidenceDetailItem(
+                      "EPRA Score",
+                      score,
+                      Icons.analytics_outlined,
+                      royalBlue,
+                    ),
+                    _evidenceDetailItem(
+                      "Priority",
+                      prio,
+                      Icons.flag_outlined,
+                      prio == "HIGH" || prio == "CRITICAL"
+                          ? const Color(0xFFDC2626)
+                          : prio == "MEDIUM"
+                          ? const Color(0xFFD97706)
+                          : royalBlue,
+                    ),
+                    _evidenceDetailItem(
+                      "Correlated Suspect",
+                      suspectName,
+                      Icons.person_search_outlined,
+                      const Color(0xFF4F46E5),
+                    ),
+                    _evidenceDetailItem(
+                      "Suspect Rank",
+                      suspectRank,
+                      Icons.military_tech_outlined,
+                      const Color(0xFFD97706),
+                    ),
+                  ],
+                ),
+                if (ev["notes"] != null || ev["description"] != null) ...[
+                  const SizedBox(height: 12),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFF8FAFC),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: const Color(0xFFE2E8F0)),
+                    ),
+                    child: Text(
+                      (ev["notes"] ?? ev["description"]).toString(),
+                      style: const TextStyle(fontSize: 12, color: darkText),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _evidenceDetailItem(
+    String label,
+    String value,
+    IconData icon,
+    Color color,
+  ) {
+    return Container(
+      constraints: const BoxConstraints(minWidth: 160),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: const Color(0xFFF8FAFC),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: const Color(0xFFE2E8F0)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 16, color: color),
+          const SizedBox(width: 8),
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                label,
+                style: const TextStyle(
+                  fontSize: 10.5,
+                  fontWeight: FontWeight.w600,
+                  color: mutedText,
+                ),
+              ),
+              const SizedBox(height: 2),
+              Text(
+                value,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w800,
+                  color: color,
+                ),
+              ),
+            ],
           ),
         ],
       ),
