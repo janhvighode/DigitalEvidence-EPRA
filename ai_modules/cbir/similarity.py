@@ -12,43 +12,27 @@ import numpy as np
 
 from sklearn.metrics.pairwise import cosine_similarity
 
-
-# ============================================================
-# CONFIGURATION & FEATURE MODALITIES
-# ============================================================
-
-LEN_GRAY = 50176
-LEN_EDGE = 50176
-LEN_ORB = 9600
-LEN_HIST = 512
-TOTAL_FEATURE_LEN = LEN_GRAY + LEN_EDGE + LEN_ORB + LEN_HIST  # 110,464
-
-# ------------------------------------------------------------
-# TRANSPARENT HEURISTIC WEIGHTS
-# NOTE: These weights are heuristic forensic parameters designed to
-# prevent color/background bias from dominating visual matching.
-# They are NOT a trained ML model and no scientific optimality or
-# numerical accuracy percentage is claimed.
-# Configurable constants:
-# ------------------------------------------------------------
-WEIGHT_EDGE = 0.35  # Edge / boundary structure agreement (heuristic)
-WEIGHT_ORB = 0.25   # ORB keypoint / local pattern agreement (heuristic)
-WEIGHT_HIST = 0.20  # Color distribution / histogram agreement (heuristic)
-WEIGHT_GRAY = 0.20  # Grayscale intensity / luminance structure (heuristic)
-
-# Forensic-safe classification thresholds
-VERY_STRONG_MATCH_THRESHOLD = 0.93
-NEAR_DUPLICATE_THRESHOLD = 0.93  # Alias for backward compatibility
-STRONG_MATCH_THRESHOLD = 0.85
-POSSIBLE_MATCH_THRESHOLD = 0.70
-WEAK_MATCH_THRESHOLD = 0.50
-VISUAL_RESEMBLANCE_THRESHOLD = 0.50
-
-# Human-readable similarity level thresholds
-VERY_HIGH_THRESHOLD = 0.90
-HIGH_THRESHOLD = 0.75
-MEDIUM_THRESHOLD = 0.60
-LOW_THRESHOLD = 0.40
+from cbir_config import (
+    HIGH_THRESHOLD,
+    LEN_EDGE,
+    LEN_GRAY,
+    LEN_HIST,
+    LEN_ORB,
+    LOW_THRESHOLD,
+    MEDIUM_THRESHOLD,
+    NEAR_DUPLICATE_THRESHOLD,
+    POSSIBLE_MATCH_THRESHOLD,
+    STRONG_MATCH_THRESHOLD,
+    TOTAL_FEATURE_LEN,
+    VERY_HIGH_THRESHOLD,
+    VERY_STRONG_MATCH_THRESHOLD,
+    VISUAL_RESEMBLANCE_THRESHOLD,
+    WEAK_MATCH_THRESHOLD,
+    WEIGHT_EDGE,
+    WEIGHT_GRAY,
+    WEIGHT_HIST,
+    WEIGHT_ORB,
+)
 
 
 # ============================================================
@@ -138,15 +122,18 @@ def cosine_similarity_score(
     ):
         return 0.0
 
-    feature1 = np.asarray(
-        feature1,
-        dtype=np.float32
-    ).reshape(1, -1)
+    feature1 = np.nan_to_num(
+        np.asarray(feature1, dtype=np.float32).reshape(1, -1),
+        nan=0.0, posinf=0.0, neginf=0.0,
+    )
 
-    feature2 = np.asarray(
-        feature2,
-        dtype=np.float32
-    ).reshape(1, -1)
+    feature2 = np.nan_to_num(
+        np.asarray(feature2, dtype=np.float32).reshape(1, -1),
+        nan=0.0, posinf=0.0, neginf=0.0,
+    )
+
+    if not np.any(feature1) or not np.any(feature2):
+        return 0.0
 
     score = cosine_similarity(
         feature1,
@@ -156,6 +143,8 @@ def cosine_similarity_score(
     score = float(
         score[0][0]
     )
+    if not np.isfinite(score):
+        return 0.0
 
     return max(
         0.0,
@@ -283,13 +272,48 @@ def compute_multi_signal_similarity(feature1, feature2):
     sim_hist = cosine_similarity_score(h1, h2)
     sim_gray = cosine_similarity_score(g1, g2)
 
-    # Weighted multi-signal fusion (heuristic weights)
-    base_score = (
-        WEIGHT_EDGE * sim_edge +
-        WEIGHT_ORB * sim_orb +
-        WEIGHT_HIST * sim_hist +
-        WEIGHT_GRAY * sim_gray
-    )
+    o1_has_orb = bool(np.any(o1))
+    o2_has_orb = bool(np.any(o2))
+    e1_has_edge = bool(np.any(e1))
+    e2_has_edge = bool(np.any(e2))
+    both_no_orb = (not o1_has_orb) and (not o2_has_orb)
+    both_no_edge = (not e1_has_edge) and (not e2_has_edge)
+
+    if both_no_orb and both_no_edge:
+        # Neither image contains detectable ORB keypoints or Canny edges (smooth/uniform images);
+        # compute normalized agreement from color histogram and grayscale luminance.
+        active_weight = WEIGHT_HIST + WEIGHT_GRAY
+        base_score = (WEIGHT_HIST * sim_hist + WEIGHT_GRAY * sim_gray) / active_weight
+        structural_local_agreement = sim_gray
+        edge_available = False
+        orb_available = False
+        skip_edge_floor = True
+    elif both_no_orb:
+        # Neither image contains detectable ORB keypoints (e.g. clean geometric/text scans);
+        # renormalize active structural, color, and grayscale weights transparently.
+        active_weight = WEIGHT_EDGE + WEIGHT_HIST + WEIGHT_GRAY
+        base_score = (
+            WEIGHT_EDGE * sim_edge +
+            WEIGHT_HIST * sim_hist +
+            WEIGHT_GRAY * sim_gray
+        ) / active_weight
+        structural_local_agreement = sim_edge
+        edge_available = True
+        orb_available = False
+        skip_edge_floor = False
+    else:
+        # Weighted multi-signal fusion (heuristic weights)
+        base_score = (
+            WEIGHT_EDGE * sim_edge +
+            WEIGHT_ORB * sim_orb +
+            WEIGHT_HIST * sim_hist +
+            WEIGHT_GRAY * sim_gray
+        )
+        structural_local_agreement = 0.60 * sim_edge + 0.40 * sim_orb
+        edge_available = True
+        orb_available = True
+        skip_edge_floor = False
+
     base_score = max(0.0, min(1.0, float(base_score)))
 
     final_score = base_score
@@ -298,28 +322,29 @@ def compute_multi_signal_similarity(feature1, feature2):
     # False-positive reduction guardrails:
     # Require structural (edge) and local (ORB) feature agreement so background/clothing
     # color cannot falsely produce a strong match between different entities.
-    structural_local_agreement = 0.60 * sim_edge + 0.40 * sim_orb
-
-    if structural_local_agreement < 0.25 or sim_edge < 0.20:
-        final_score = min(final_score, 0.45)
-        safeguard_applied = True
-    elif structural_local_agreement < 0.40 or sim_edge < 0.35:
-        final_score = min(final_score, 0.65)
-        safeguard_applied = True
-    elif structural_local_agreement < 0.50 or sim_edge < 0.45:
-        # Cannot be Strong or Very Strong Match if structural agreement < 0.50
-        final_score = min(final_score, 0.80)
-        safeguard_applied = True
-    elif structural_local_agreement < 0.70 or sim_edge < 0.60:
-        # Cannot be Very Strong Match if structural agreement < 0.70
-        final_score = min(final_score, 0.90)
-        safeguard_applied = True
+    if not skip_edge_floor:
+        if structural_local_agreement < 0.25 or sim_edge < 0.20:
+            final_score = min(final_score, 0.45)
+            safeguard_applied = True
+        elif structural_local_agreement < 0.40 or sim_edge < 0.35:
+            final_score = min(final_score, 0.65)
+            safeguard_applied = True
+        elif structural_local_agreement < 0.50 or sim_edge < 0.45:
+            # Cannot be Strong or Very Strong Match if structural agreement < 0.50
+            final_score = min(final_score, 0.80)
+            safeguard_applied = True
+        elif structural_local_agreement < 0.70 or sim_edge < 0.60:
+            # Cannot be Very Strong Match if structural agreement < 0.70
+            final_score = min(final_score, 0.90)
+            safeguard_applied = True
 
     final_score = float(round(max(0.0, min(1.0, final_score)), 4))
 
     signals = {
         "edge_similarity": float(round(sim_edge, 4)),
+        "edge_available": edge_available,
         "orb_similarity": float(round(sim_orb, 4)),
+        "orb_available": orb_available,
         "color_similarity": float(round(sim_hist, 4)),
         "grayscale_similarity": float(round(sim_gray, 4)),
         "hist_similarity": float(round(sim_hist, 4)),
@@ -406,21 +431,14 @@ def semantic_score(score):
 
     try:
         score = float(score)
-
     except (TypeError, ValueError):
-        score = 0.0
+        return 0.0
 
-    score = max(
-        0.0,
-        min(1.0, score)
-    )
+    if not np.isfinite(score):
+        return 0.0
 
-    return float(
-        round(
-            score,
-            2
-        )
-    )
+    score = max(0.0, min(1.0, score))
+    return float(round(score, 4))
 
 
 # ============================================================

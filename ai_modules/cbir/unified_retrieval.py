@@ -135,6 +135,42 @@ def retrieve_evidence(
     ranked_evidence = []
     cbir_relationships = []
 
+    if query_type in ("clip_text", "semantic_image_text"):
+        from clip_semantic_search import search_images_by_semantic_text
+
+        clip_res = search_images_by_semantic_text(
+            case_id=case_id_str,
+            query_text=query_text or "",
+            case_evidence=case_evidence,
+            top_k=top_k,
+        )
+        clip_res["query_type"] = query_type
+        clip_res["timestamp"] = timestamp
+        clip_res["ranked_evidence"] = clip_res.get("results", [])
+        return clip_res
+
+    if query_type in ("multimodal", "auto"):
+        from multimodal_retrieval import retrieve_multimodal_evidence
+
+        mm_case_ev = []
+        for ev in case_evidence:
+            row = dict(ev)
+            row.setdefault("file_path", ev.get("image_path"))
+            mm_case_ev.append(row)
+
+        mm_res = retrieve_multimodal_evidence(
+            case_id=case_id_str,
+            case_evidence=mm_case_ev,
+            query_file_path=query_image_path,
+            query_evidence_id=query_evidence_id,
+            top_k=top_k,
+        )
+        mm_res["query_type"] = query_type
+        mm_res["timestamp"] = timestamp
+        mm_res["ranked_evidence"] = mm_res.get("results", [])
+        mm_res["forensic_notice"] = FORENSIC_DISCLAIMER
+        return mm_res
+
     if query_type == "image":
         if not query_image_path or not os.path.isfile(query_image_path):
             return {

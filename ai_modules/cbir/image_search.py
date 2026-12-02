@@ -8,10 +8,12 @@
 
 import os
 
+from cbir_config import DEFAULT_TOP_K
+from feature_database import normalize_category
 from feature_extractor import (
-    load_image,
-    extract_features
+    get_or_extract_features,
 )
+from preprocessing import validate_image_file
 
 from similarity import (
     calculate_similarity,
@@ -36,7 +38,7 @@ from hash_verifier import are_exact_duplicates
 def search_similar_images(
     query_image_path,
     case_evidence=None,
-    top_k=5,
+    top_k=DEFAULT_TOP_K,
     case_id=None,
     query_evidence_id=None
 ):
@@ -96,37 +98,53 @@ def search_similar_images(
         return []
 
     # --------------------------------------------------------
-    # Load query image
-    # --------------------------------------------------------
-
-    query_image = load_image(query_image_path)
-    if query_image is None:
-        print(f"Unable to load query image: {query_image_path}")
-        return []
-
-    # --------------------------------------------------------
-    # Extract query features
-    # --------------------------------------------------------
-
-    query_features = extract_features(query_image)
-    if query_features is None:
-        print("Unable to extract features from query image.")
-        return []
-
-    # --------------------------------------------------------
     # Auto-resolve query_evidence_id if not explicitly provided
     # --------------------------------------------------------
-    if not query_evidence_id and query_image_path:
+    query_ev_record = None
+    if query_evidence_id:
+        for ev in case_evidence:
+            if isinstance(ev, dict) and str(ev.get("evidence_id")) == str(query_evidence_id):
+                query_ev_record = ev
+                break
+    elif query_image_path:
         for ev in case_evidence:
             if isinstance(ev, dict) and ev.get("image_path"):
                 try:
                     if os.path.abspath(ev["image_path"]) == os.path.abspath(query_image_path):
                         query_evidence_id = str(ev.get("evidence_id"))
+                        query_ev_record = ev
                         break
                 except (TypeError, ValueError, OSError):
                     if ev["image_path"] == query_image_path:
                         query_evidence_id = str(ev.get("evidence_id"))
+                        query_ev_record = ev
                         break
+
+    # --------------------------------------------------------
+    # Validate and load/reuse query image features
+    # --------------------------------------------------------
+    is_valid_q, q_err = validate_image_file(query_image_path)
+    if not is_valid_q:
+        print(f"Unable to validate query image: {q_err}")
+        return []
+
+    query_cat_norm = normalize_category(
+        query_ev_record.get("category") if query_ev_record else None,
+        query_image_path,
+    )
+    query_features, _, feat_err = get_or_extract_features(
+        image_path=query_image_path,
+        case_id=case_id,
+        evidence_id=query_evidence_id,
+        category=query_cat_norm,
+        feature_path=query_ev_record.get("feature_path") if query_ev_record else None,
+        expected_sha256=query_ev_record.get("sha256_hash") if query_ev_record else None,
+        description=query_ev_record.get("description") if query_ev_record else None,
+        persist=bool(case_id and query_evidence_id),
+    )
+    if query_features is None:
+        print(f"Unable to extract features from query image: {feat_err}")
+        return []
 
     results = []
 
@@ -141,7 +159,7 @@ def search_similar_images(
 
         evidence_id = evidence.get("evidence_id")
         image_path = evidence.get("image_path")
-        category = evidence.get("category")
+        category = normalize_category(evidence.get("category"), image_path)
         ev_case_id = evidence.get("case_id", case_id)
         ev_desc = evidence.get("description", "")
 
@@ -163,7 +181,7 @@ def search_similar_images(
                 continue
 
         # ----------------------------------------------------
-        # Check candidate image exists
+        # Check candidate image exists and is valid
         # ----------------------------------------------------
 
         if not os.path.isfile(image_path):
@@ -187,6 +205,7 @@ def search_similar_images(
             signals = {
                 "edge_similarity": 1.0,
                 "orb_similarity": 1.0,
+                "orb_available": True,
                 "color_similarity": 1.0,
                 "grayscale_similarity": 1.0,
                 "hist_similarity": 1.0,
@@ -197,17 +216,16 @@ def search_similar_images(
             }
         else:
             is_exact_hash_match = False
-            candidate_features = None
-
-            f_path = evidence.get("feature_path")
-            if f_path and os.path.isfile(f_path):
-                candidate_features = load_feature_vector(f_path)
-
-            if candidate_features is None:
-                candidate_image = load_image(image_path)
-                if candidate_image is None:
-                    continue
-                candidate_features = extract_features(candidate_image)
+            candidate_features, _, _ = get_or_extract_features(
+                image_path=image_path,
+                case_id=ev_case_id or case_id,
+                evidence_id=str(evidence_id),
+                category=category,
+                feature_path=evidence.get("feature_path"),
+                expected_sha256=cand_hash or evidence.get("sha256_hash"),
+                description=ev_desc,
+                persist=bool(ev_case_id or case_id),
+            )
 
             if candidate_features is None:
                 continue
@@ -375,10 +393,12 @@ def format_investigator_image_result(result_item):
         },
         "compared_evidence": {
             "evidence_id": c_id,
-            "filename": c_fn
+            "filename": c_fn,
+            "category": result_item.get("category", "Image")
         },
         "match_analysis": {
             "visual_similarity_score": vis_pct,
+            "similarity_percentage": round(vis_score * 100, 2),
             "semantic_score": sem_pct,
             "classification": result_item.get("classification", "No Significant Visual Match"),
             "confidence_level": result_item.get("confidence_level", "Low")

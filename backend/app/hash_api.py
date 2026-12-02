@@ -1,3 +1,5 @@
+
+
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.openapi.utils import get_openapi
@@ -29,6 +31,8 @@ app = FastAPI(
 
 # Initialize database schema immediately on import
 init_db()
+
+
 
 # Register route modules
 app.include_router(hash_router)

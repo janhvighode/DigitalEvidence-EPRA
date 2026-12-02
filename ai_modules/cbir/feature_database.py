@@ -8,6 +8,9 @@
 
 import os
 import sqlite3
+from pathlib import Path
+
+from cbir_config import DEFAULT_CBIR_DB_PATH, SUPPORTED_EVIDENCE_CATEGORIES
 
 
 # ============================================================
@@ -16,8 +19,50 @@ import sqlite3
 
 DATABASE_PATH = os.getenv(
     "CBIR_DATABASE_PATH",
-    "database/images.db"
+    DEFAULT_CBIR_DB_PATH
 )
+
+
+def normalize_category(category=None, image_path=None):
+    """
+    Normalize evidence category label cleanly across all project categories:
+    Persons, Laptops, Mobiles, Vehicles, Weapons, Documents, Crime Scene, etc.
+    """
+    raw = str(category or "").strip()
+    if not raw and image_path:
+        parent = Path(str(image_path)).parent.name.strip()
+        if parent.lower() in SUPPORTED_EVIDENCE_CATEGORIES:
+            raw = parent
+
+    if not raw:
+        return "General"
+
+    norm = raw.lower().replace("-", "_").replace(" ", "_")
+    mapping = {
+        "person": "Persons",
+        "persons": "Persons",
+        "laptop": "Laptops",
+        "laptops": "Laptops",
+        "mobile": "Mobiles",
+        "mobiles": "Mobiles",
+        "phone": "Mobiles",
+        "vehicle": "Vehicles",
+        "vehicles": "Vehicles",
+        "car": "Vehicles",
+        "cars": "Vehicles",
+        "weapon": "Weapons",
+        "weapons": "Weapons",
+        "gun": "Weapons",
+        "document": "Documents",
+        "documents": "Documents",
+        "crime_scene": "Crime Scene",
+        "crimescene": "Crime Scene",
+        "scene": "Crime Scene",
+        "image": "Image",
+        "photo": "Image",
+        "general": "General",
+    }
+    return mapping.get(norm, raw)
 
 
 # ============================================================
@@ -80,6 +125,8 @@ def create_table():
 
             feature_path TEXT NOT NULL DEFAULT '',
 
+            clip_feature_path TEXT,
+
             sha256_hash TEXT,
 
             description TEXT,
@@ -104,6 +151,7 @@ def create_table():
         ("evidence_id", "TEXT NOT NULL DEFAULT ''"),
         ("image_path", "TEXT NOT NULL DEFAULT ''"),
         ("feature_path", "TEXT NOT NULL DEFAULT ''"),
+        ("clip_feature_path", "TEXT"),
         ("sha256_hash", "TEXT"),
         ("description", "TEXT"),
         ("created_at", "TEXT")
@@ -280,6 +328,25 @@ def insert_feature(
     connection.close()
 
 
+def update_clip_feature_path(case_id, evidence_id, clip_feature_path):
+    """Persist the optional 512-dim CLIP image embedding .npy path for an indexed image."""
+    if not case_id or not evidence_id or not clip_feature_path:
+        return
+    create_table()
+    connection = connect_database()
+    cursor = connection.cursor()
+    cursor.execute(
+        """
+        UPDATE image_features
+        SET clip_feature_path = ?
+        WHERE case_id = ? AND evidence_id = ?
+        """,
+        (str(clip_feature_path), str(case_id), str(evidence_id)),
+    )
+    connection.commit()
+    connection.close()
+
+
 # ============================================================
 # GET ALL EVIDENCE FOR SELECTED CASE
 # ============================================================
@@ -310,7 +377,8 @@ def get_case_evidence(case_id):
             feature_path,
             created_at,
             sha256_hash,
-            description
+            description,
+            clip_feature_path
 
         FROM image_features
 
@@ -339,7 +407,8 @@ def get_case_evidence(case_id):
                 "feature_path": row[3],
                 "created_at": row[4],
                 "sha256_hash": row[5],
-                "description": row[6]
+                "description": row[6],
+                "clip_feature_path": row[7],
             }
         )
 
@@ -380,7 +449,8 @@ def get_evidence(
             feature_path,
             created_at,
             sha256_hash,
-            description
+            description,
+            clip_feature_path
 
         FROM image_features
 
@@ -409,7 +479,8 @@ def get_evidence(
         "feature_path": row[3],
         "created_at": row[4],
         "sha256_hash": row[5],
-        "description": row[6]
+        "description": row[6],
+        "clip_feature_path": row[7],
     }
 
 

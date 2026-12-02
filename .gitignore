@@ -1,0 +1,42 @@
+# Python caches & test caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Virtual environments & secrets
+venv/
+.venv/
+env/
+.env
+.env.*
+!.env.example
+
+# Local runtime & test SQLite databases
+*.db
+*.sqlite
+*.sqlite3
+
+# Uploaded files & runtime/test artifacts
+uploads/
+generated_reports/
+datasets/features/CASE-*/
+datasets/features/CASE_*/
+test_cases/*/features/*.npy
+backend/project_files.txt
+backend/project_structure.txt
+
+# Flutter / Dart build artifacts
+frontend/.dart_tool/
+frontend/.flutter-plugins
+frontend/.flutter-plugins-dependencies
+frontend/build/
+*.iml
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

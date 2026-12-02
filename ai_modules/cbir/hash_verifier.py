@@ -14,12 +14,9 @@ PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..
 for p in [
     PROJECT_ROOT,
     os.path.join(PROJECT_ROOT, "backend"),
-    os.path.join(PROJECT_ROOT, "backend", "app"),
-    os.path.join(PROJECT_ROOT, "backend", "app", "services"),
-    os.path.join(PROJECT_ROOT, "backend", "services")
 ]:
     if p not in sys.path:
-        sys.path.insert(0, p)
+        sys.path.append(p)
 
 try:
     from backend.app.services.hash_service import HashService

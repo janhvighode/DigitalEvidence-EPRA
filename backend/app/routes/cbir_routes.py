@@ -35,12 +35,14 @@ from app.services.timeline_service import TimelineService
 from app.services.hash_manifest_service import validate_safe_id
 
 # Member 3 CBIR Modules
-from feature_database import get_case_evidence, get_evidence as get_cbir_evidence, insert_feature
+from feature_database import get_case_evidence, get_evidence as get_cbir_evidence, insert_feature, normalize_category
 from image_search import (
     search_similar_images,
     format_investigator_image_result,
     render_investigator_image_card
 )
+from preprocessing import validate_image_file
+from semantic_score import compute_evidence_semantic_score
 from similarity import compute_multi_signal_similarity, classify_match
 from hash_verifier import are_exact_duplicates
 
@@ -96,7 +98,10 @@ class CandidateMatchResult(BaseModel):
     query_filename: str
     candidate_evidence_id: str
     candidate_filename: str
+    category: Optional[str] = None
+    similarity: float
     visual_similarity_score: float
+    similarity_percentage: float
     semantic_score: float
     edge_similarity: float
     orb_similarity: float
@@ -104,6 +109,7 @@ class CandidateMatchResult(BaseModel):
     grayscale_similarity: float
     sha256_exact_duplicate: bool
     classification: str
+    status: str
     confidence_level: str
     verification_required: bool
     investigation_recommendation: str
@@ -116,9 +122,11 @@ class CBIRCompareResponse(BaseModel):
     case_id: str
     query_evidence_id: str
     query_filename: str
+    query_category: Optional[str] = None
     total_case_evidence: int
     eligible_image_count: int
     candidates_compared: int
+    semantic_score: Optional[float] = None
     results: List[CandidateMatchResult]
     cards: List[Dict[str, Any]]
     forensic_notice: str
@@ -128,7 +136,7 @@ class CBIRCompareResponse(BaseModel):
 # HELPER FUNCTIONS: DYNAMIC EVIDENCE RESOLUTION & IMAGE FILTER
 # ============================================================
 
-SUPPORTED_IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".bmp", ".webp", ".gif", ".tiff")
+SUPPORTED_IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".bmp", ".webp", ".gif", ".tiff", ".tif")
 
 
 def is_eligible_image_evidence(
@@ -337,6 +345,15 @@ def execute_cbir_comparison(
             detail=f"Evidence image file not found on disk: {query_fn}"
         )
 
+    is_valid_img, img_err = validate_image_file(query_img_path)
+    if not is_valid_img:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=img_err or f"Invalid or corrupted image evidence: {query_fn}"
+        )
+
+    query_category_norm = normalize_category(query_cat, query_img_path)
+
     # 4. Dynamically identify ALL eligible image candidates from SAME case
     eligible_candidates = []
     for ev in all_case_evidence:
@@ -377,9 +394,11 @@ def execute_cbir_comparison(
             "case_id": clean_case_id,
             "query_evidence_id": clean_query_id,
             "query_filename": query_fn,
+            "query_category": query_category_norm,
             "total_case_evidence": total_case_evidence_count,
             "eligible_image_count": 1,
             "candidates_compared": 0,
+            "semantic_score": 0.0,
             "results": [],
             "cards": [],
             "forensic_notice": (
@@ -399,6 +418,11 @@ def execute_cbir_comparison(
     )
 
     candidates_compared = len(raw_ranked_results)
+    ev_semantic_score = compute_evidence_semantic_score(
+        matches=raw_ranked_results,
+        candidates_compared=candidates_compared,
+        query_valid=True,
+    )
 
     # 7. Apply Top-K ONLY AFTER complete comparison and deterministic ranking
     k_limit = int(top_k) if (top_k is not None and int(top_k) > 0) else len(raw_ranked_results)
@@ -411,6 +435,9 @@ def execute_cbir_comparison(
     for item in sliced_results:
         c_id = str(item.get("candidate_evidence_id", item.get("evidence_id", "")))
         c_fn = str(item.get("candidate_filename", item.get("filename_or_name", c_id)))
+        vis_val = float(item.get("visual_similarity_score", item.get("similarity", 0.0)))
+        c_cat = normalize_category(item.get("category"), item.get("image_path"))
+        cls_label = str(item.get("classification", "No Significant Visual Match"))
 
         match_res = {
             "rank": item.get("rank", 1),
@@ -419,14 +446,18 @@ def execute_cbir_comparison(
             "query_filename": query_fn,
             "candidate_evidence_id": c_id,
             "candidate_filename": c_fn,
-            "visual_similarity_score": float(item.get("visual_similarity_score", item.get("similarity", 0.0))),
+            "category": c_cat,
+            "similarity": vis_val,
+            "visual_similarity_score": vis_val,
+            "similarity_percentage": round(vis_val * 100.0, 2),
             "semantic_score": float(item.get("semantic_score", 0.0)),
             "edge_similarity": float(item.get("edge_similarity", 0.0)),
             "orb_similarity": float(item.get("orb_similarity", 0.0)),
             "color_similarity": float(item.get("color_similarity", 0.0)),
             "grayscale_similarity": float(item.get("grayscale_similarity", 0.0)),
             "sha256_exact_duplicate": bool(item.get("sha256_exact_duplicate", False)),
-            "classification": str(item.get("classification", "No Significant Visual Match")),
+            "classification": cls_label,
+            "status": cls_label,
             "confidence_level": str(item.get("confidence_level", "Low")),
             "verification_required": bool(item.get("verification_required", True)),
             "investigation_recommendation": str(item.get("investigation_recommendation", "REVIEW_MANUALLY")),
@@ -457,9 +488,11 @@ def execute_cbir_comparison(
         "case_id": clean_case_id,
         "query_evidence_id": clean_query_id,
         "query_filename": query_fn,
+        "query_category": query_category_norm,
         "total_case_evidence": total_case_evidence_count,
         "eligible_image_count": total_eligible_images,
         "candidates_compared": candidates_compared,
+        "semantic_score": ev_semantic_score,
         "results": formatted_results,
         "cards": investigator_cards,
         "forensic_notice": (

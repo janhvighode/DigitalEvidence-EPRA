@@ -3,449 +3,231 @@
 #
 # Module : CBIR
 # File   : cbir_service.py
-# Purpose: Main CBIR investigation pipeline
+# Purpose: Main CBIR investigation pipeline and EPRA
+#          Semantic Intelligence (SI) integration bridge.
 #
 # Author : Member 3 (Trisha)
 # ============================================================
 
-from feature_database import get_case_evidence
+import os
+from typing import Any, Dict, List, Optional
 
-from image_search import (
-    search_similar_images,
-    format_search_results
-)
-
-from duplicate_detector import (
-    process_duplicate_results
-)
-
+from cbir_config import DEFAULT_TOP_K
+from duplicate_detector import process_duplicate_results
+from feature_database import get_case_evidence, normalize_category
+from image_search import format_search_results, search_similar_images
+from preprocessing import validate_image_file
 from relationship_engine import (
+    create_graph_edges,
+    create_graph_nodes,
     generate_relationships,
     get_graph_relationships,
-    create_graph_nodes,
-    create_graph_edges
+)
+from semantic_score import compute_evidence_semantic_score
+
+
+FORENSIC_NOTICE = (
+    "CBIR results represent visual comparison assistance only. "
+    "Similarity does not establish identity, common source, authenticity, "
+    "or criminal association. Investigator verification is required."
 )
 
 
-# ============================================================
-# MAIN CBIR PIPELINE
-# ============================================================
+def _error_payload(
+    message: str,
+    case_id: Optional[str] = None,
+    evidence_id: Optional[str] = None,
+    status: str = "Error",
+    semantic_score: Optional[float] = None,
+) -> Dict[str, Any]:
+    return {
+        "status": status,
+        "message": message,
+        "case_id": case_id,
+        "query_evidence_id": evidence_id,
+        "source_evidence": evidence_id,
+        "query_category": None,
+        "query_image": None,
+        "semantic_score": semantic_score,
+        "candidates_compared": 0,
+        "results_returned": 0,
+        "matches": [],
+        "relationships": [],
+        "graph": {"nodes": [], "edges": []},
+        "forensic_notice": FORENSIC_NOTICE,
+    }
+
 
 def run_cbir(
     case_id,
     evidence_id,
-    top_k=5
+    top_k=DEFAULT_TOP_K,
+    case_evidence: Optional[List[Dict[str, Any]]] = None,
 ):
     """
-    Execute the complete CBIR pipeline for one evidence item.
-
-    Pipeline:
-
-        Case
-          ↓
-        Evidence validation
-          ↓
-        Query image
-          ↓
-        Case-restricted CBIR search
-          ↓
-        Visual similarity
-          ↓
-        Conservative classification
-          ↓
-        Evidence relationships
-          ↓
-        Graph-ready nodes and edges
-
-    IMPORTANT:
-    CBIR provides visual comparison assistance only.
-
-    It does NOT establish:
-        - same person
-        - same object
-        - same device
-        - same source
-        - same location
-        - same crime
-        - authenticity
+    Execute the complete CBIR pipeline for one image evidence item
+    strictly within the selected case (across all supported categories).
     """
-
-    # --------------------------------------------------------
-    # Validate case ID
-    # --------------------------------------------------------
-
     if not case_id:
-
-        return {
-            "status": "Error",
-            "message": "Case ID was not provided.",
-            "case_id": None,
-            "source_evidence": None,
-            "matches": [],
-            "relationships": [],
-            "graph": {
-                "nodes": [],
-                "edges": []
-            }
-        }
-
-    # --------------------------------------------------------
-    # Validate evidence ID
-    # --------------------------------------------------------
+        return _error_payload("Case ID was not provided.")
 
     if not evidence_id:
+        return _error_payload("Evidence ID was not provided.", case_id=str(case_id))
 
-        return {
-            "status": "Error",
-            "message": "Evidence ID was not provided.",
-            "case_id": str(case_id),
-            "source_evidence": None,
-            "matches": [],
-            "relationships": [],
-            "graph": {
-                "nodes": [],
-                "edges": []
-            }
-        }
-
-    case_id = str(case_id)
-    evidence_id = str(evidence_id)
-
-    # --------------------------------------------------------
-    # Validate top_k
-    # --------------------------------------------------------
+    case_id = str(case_id).strip()
+    evidence_id = str(evidence_id).strip()
 
     try:
         top_k = int(top_k)
     except (TypeError, ValueError):
-        top_k = 5
+        top_k = DEFAULT_TOP_K
+    top_k = max(1, min(top_k, 50))
 
-    top_k = max(
-        1,
-        min(
-            top_k,
-            50
-        )
-    )
-
-    # --------------------------------------------------------
-    # Fetch evidence belonging ONLY to selected case
-    # --------------------------------------------------------
-
-    case_evidence = get_case_evidence(
-        case_id
-    )
+    if case_evidence is None:
+        case_evidence = get_case_evidence(case_id)
 
     if not case_evidence:
-
-        return {
-            "status": "No Evidence",
-            "message":
-                "No evidence was found for the selected case.",
-            "case_id": case_id,
-            "source_evidence": evidence_id,
-            "matches": [],
-            "relationships": [],
-            "graph": {
-                "nodes": [],
-                "edges": []
-            }
-        }
-
-    # --------------------------------------------------------
-    # Find selected evidence
-    # --------------------------------------------------------
-
-    query_evidence = None
-
-    for evidence in case_evidence:
-
-        if not isinstance(
-            evidence,
-            dict
-        ):
-            continue
-
-        current_id = evidence.get(
-            "evidence_id"
+        return _error_payload(
+            "No evidence was found for the selected case.",
+            case_id=case_id,
+            evidence_id=evidence_id,
+            status="No Evidence",
         )
 
-        if current_id is None:
+    query_evidence = None
+    for evidence in case_evidence:
+        if not isinstance(evidence, dict):
             continue
-
-        if str(current_id) == evidence_id:
-
+        current_id = evidence.get("evidence_id")
+        if current_id is not None and str(current_id) == evidence_id:
             query_evidence = evidence
             break
 
-    # --------------------------------------------------------
-    # Verify evidence belongs to selected case
-    # --------------------------------------------------------
-
     if query_evidence is None:
-
-        return {
-            "status": "Error",
-            "message":
-                "Selected evidence does not belong to "
-                "the selected case.",
-            "case_id": case_id,
-            "source_evidence": evidence_id,
-            "matches": [],
-            "relationships": [],
-            "graph": {
-                "nodes": [],
-                "edges": []
-            }
-        }
-
-    # --------------------------------------------------------
-    # Get query image path
-    # --------------------------------------------------------
-
-    query_image_path = query_evidence.get(
-        "image_path"
-    )
-
-    if not query_image_path:
-
-        return {
-            "status": "Error",
-            "message":
-                "Selected evidence does not contain "
-                "a valid image path.",
-            "case_id": case_id,
-            "source_evidence": evidence_id,
-            "matches": [],
-            "relationships": [],
-            "graph": {
-                "nodes": [],
-                "edges": []
-            }
-        }
-
-    # --------------------------------------------------------
-    # Search ONLY inside selected case
-    # --------------------------------------------------------
-
-    raw_matches = search_similar_images(
-
-        query_image_path=query_image_path,
-
-        case_evidence=case_evidence,
-
-        top_k=top_k,
-
-        case_id=case_id,
-
-        query_evidence_id=evidence_id
-    )
-
-    # --------------------------------------------------------
-    # Format CBIR results
-    # --------------------------------------------------------
-
-    formatted_matches = format_search_results(
-        raw_matches
-    )
-
-    # --------------------------------------------------------
-    # Apply conservative classification
-    # --------------------------------------------------------
-
-    final_matches = process_duplicate_results(
-        formatted_matches
-    )
-
-    # --------------------------------------------------------
-    # Add explicit source evidence information
-    # --------------------------------------------------------
-
-    for match in final_matches:
-
-        match["source_evidence_id"] = evidence_id
-
-        match["query_image"] = query_image_path
-
-        match["case_id"] = case_id
-
-        match["comparison_type"] = (
-            "CBIR visual comparison"
+        return _error_payload(
+            "Selected evidence does not belong to the selected case.",
+            case_id=case_id,
+            evidence_id=evidence_id,
         )
 
-    # --------------------------------------------------------
-    # Generate evidence relationships
-    # --------------------------------------------------------
+    query_image_path = query_evidence.get("image_path")
+    if not query_image_path:
+        return _error_payload(
+            "Selected evidence does not contain a valid image path.",
+            case_id=case_id,
+            evidence_id=evidence_id,
+        )
+
+    is_valid_img, img_err = validate_image_file(query_image_path)
+    if not is_valid_img:
+        return _error_payload(
+            img_err or "Invalid or corrupted query image.",
+            case_id=case_id,
+            evidence_id=evidence_id,
+        )
+
+    query_category = normalize_category(query_evidence.get("category"), query_image_path)
+
+    # Compare against ALL eligible images in the case first, then slice top_k
+    raw_matches = search_similar_images(
+        query_image_path=query_image_path,
+        case_evidence=case_evidence,
+        top_k=None,
+        case_id=case_id,
+        query_evidence_id=evidence_id,
+    )
+
+    formatted_matches = format_search_results(raw_matches)
+    all_final_matches = process_duplicate_results(formatted_matches)
+
+    for match in all_final_matches:
+        match["source_evidence_id"] = evidence_id
+        match["query_image"] = query_image_path
+        match["case_id"] = case_id
+        match["comparison_type"] = "CBIR visual comparison"
+        match["category"] = normalize_category(match.get("category"), match.get("image_path"))
+        match["similarity_percentage"] = round(
+            float(match.get("visual_similarity_score", match.get("similarity", 0.0))) * 100.0, 2
+        )
+
+    candidates_compared = len(all_final_matches)
+    ev_semantic_score = compute_evidence_semantic_score(
+        matches=all_final_matches,
+        candidates_compared=candidates_compared,
+        query_valid=True,
+    )
+
+    final_matches = all_final_matches[:top_k]
 
     relationships = generate_relationships(
-
         source_evidence=evidence_id,
-
-        search_results=final_matches
+        search_results=final_matches,
     )
-
-    # --------------------------------------------------------
-    # Keep only relationships suitable for graph
-    # --------------------------------------------------------
-
-    graph_relationships = get_graph_relationships(
-        relationships
-    )
-
-    # --------------------------------------------------------
-    # Generate graph nodes
-    # --------------------------------------------------------
-
-    graph_nodes = create_graph_nodes(
-        graph_relationships
-    )
-
-    # --------------------------------------------------------
-    # Generate graph edges
-    # --------------------------------------------------------
-
-    graph_edges = create_graph_edges(
-        graph_relationships
-    )
-
-    # --------------------------------------------------------
-    # Final response
-    # --------------------------------------------------------
+    graph_relationships = get_graph_relationships(relationships)
+    graph_nodes = create_graph_nodes(graph_relationships)
+    graph_edges = create_graph_edges(graph_relationships)
 
     return {
-
-        "status":
-            "Success",
-
-        "case_id":
-            case_id,
-
-        "source_evidence":
-            evidence_id,
-
-        "query_image":
-            query_image_path,
-
-        "comparison_scope":
-            "Selected case evidence only",
-
-        "total_case_evidence":
-            len(case_evidence),
-
-        "results_returned":
-            len(final_matches),
-
-        "matches":
-            final_matches,
-
-        "relationships":
-            relationships,
-
-        "graph":
-            {
-                "nodes":
-                    graph_nodes,
-
-                "edges":
-                    graph_edges
-            },
-
-        "forensic_notice":
-            "CBIR results represent visual comparison "
-            "assistance only. Similarity does not establish "
-            "identity, common source, authenticity, or "
-            "criminal association. Investigator verification "
-            "is required."
+        "status": "Success" if candidates_compared > 0 else "no_candidates",
+        "case_id": case_id,
+        "query_evidence_id": evidence_id,
+        "source_evidence": evidence_id,
+        "query_category": query_category,
+        "query_image": query_image_path,
+        "comparison_scope": "Selected case evidence only",
+        "total_case_evidence": len(case_evidence),
+        "candidates_compared": candidates_compared,
+        "results_returned": len(final_matches),
+        "semantic_score": ev_semantic_score,
+        "matches": final_matches,
+        "relationships": relationships,
+        "graph": {
+            "nodes": graph_nodes,
+            "edges": graph_edges,
+        },
+        "forensic_notice": FORENSIC_NOTICE,
     }
 
 
-# ============================================================
-# BACKEND WRAPPER
-# ============================================================
+def compute_case_image_semantic_scores(
+    case_id: str,
+    case_evidence: List[Dict[str, Any]],
+    top_k: int = DEFAULT_TOP_K,
+) -> Dict[str, Dict[str, Any]]:
+    """
+    Execute case-isolated CBIR across all eligible image items in a case and
+    return per-evidence semantic_score + Top-K matches for EPRA integration.
+    """
+    results_by_id: Dict[str, Dict[str, Any]] = {}
+    if not case_id or not case_evidence:
+        return results_by_id
 
-def process_case(
-    case_id,
-    evidence_id,
-    top_k=5
-):
+    for ev in case_evidence:
+        if not isinstance(ev, dict):
+            continue
+        ev_id = str(ev.get("evidence_id") or "").strip()
+        if not ev_id:
+            continue
+        cbir_res = run_cbir(
+            case_id=str(case_id),
+            evidence_id=ev_id,
+            top_k=top_k,
+            case_evidence=case_evidence,
+        )
+        results_by_id[ev_id] = cbir_res
+
+    return results_by_id
+
+
+def process_case(case_id, evidence_id, top_k=DEFAULT_TOP_K):
     """
     Backend integration entry point.
-
-    The backend can call this function when an investigator
-    requests CBIR analysis for a selected evidence item.
     """
+    return run_cbir(case_id=case_id, evidence_id=evidence_id, top_k=top_k)
 
-    return run_cbir(
-        case_id=case_id,
-        evidence_id=evidence_id,
-        top_k=top_k
-    )
-
-
-# ============================================================
-# SIMPLE PIPELINE TEST
-# ============================================================
 
 if __name__ == "__main__":
-
     print("=" * 75)
-    print("DIGITAL EVIDENCE EPRA")
-    print("CBIR COMPLETE PIPELINE")
+    print("DIGITAL EVIDENCE EPRA - CBIR COMPLETE PIPELINE")
     print("=" * 75)
-
-    print()
-
-    print(
-        "CBIR service is ready."
-    )
-
-    print()
-
-    print(
-        "Backend input required:"
-    )
-
-    print(
-        "1. case_id"
-    )
-
-    print(
-        "2. evidence_id"
-    )
-
-    print(
-        "3. optional top_k"
-    )
-
-    print()
-
-    print(
-        "Pipeline:"
-    )
-
-    print(
-        "Case -> Evidence -> Image Search -> "
-        "Similarity -> Classification -> "
-        "Relationships -> Graph"
-    )
-
-    print()
-
-    print(
-        "Search scope:"
-    )
-
-    print(
-        "Selected case evidence ONLY"
-    )
-
-    print()
-
-    print(
-        "No case IDs, evidence IDs or image paths "
-        "are hardcoded."
-    )
-
-    print()
-
-    print("=" * 75)
+    print("CBIR service is ready.")
